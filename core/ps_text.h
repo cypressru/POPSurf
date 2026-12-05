@@ -39,6 +39,7 @@ void           ps_text_destroy(ps_text_cache *tc);
 /* Returns NULL when the font table is full or the atlas will not bake. A NULL
  * font is survivable: callers fall back to a font they already have. */
 ps_font *ps_text_font(ps_text_cache *tc, int px_size);
+ps_font *ps_text_font_nearest(ps_text_cache *tc, int px_size);
 
 void ps_font_get_metrics(const ps_font *f, ps_font_metrics *out);
 
