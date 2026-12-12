@@ -4,8 +4,12 @@
        GET/POST /online/web.php?u=<the https address, url-encoded>
    It passes the browser's cookies and form data along, and hands back the page, its type, its cookies and any
    redirect - without following redirects itself, so the Dreamcast keeps track of where it really is.
-   Safety: only public http/https addresses (never this server's own network), only the POPSurf browser,
-   2 MB per answer, 20 s per fetch. Nothing is logged or stored here. */
+   The leg between the Dreamcast and this server is plain HTTP, so POPSurf only uses this helper when the
+   user has turned it on, and only for sites its own TLS cannot open.
+   Safety: only public IPv4 http/https addresses (never this server's own network), 2 MB per answer, 20 s
+   per fetch, and a per-address request budget so the helper is not a free open proxy. The User-Agent check
+   only keeps casual visitors out; anyone can send that header, which is what the budget is for.
+   Nothing is logged; the budget keeps one small counter file per client address in the temp directory. */
 
 header('Cache-Control: no-store');
 $fail = function ($code, $msg) {
@@ -17,6 +21,19 @@ $fail = function ($code, $msg) {
 $ua = $_SERVER['HTTP_USER_AGENT'] ?? '';
 if (stripos($ua, 'POPSurf') === false && stripos($ua, 'DreamSurf') === false && stripos($ua, 'DC99Web') === false) $fail(403, 'This helper is only for the POPSurf browser on Dreamcast.');
 if (!function_exists('curl_init')) $fail(500, 'cURL is not available on this server.');
+
+/* request budget: DC99_WEB_RATE requests per minute per client address (a picture-heavy page is ~40) */
+$rate = (int)(getenv('DC99_WEB_RATE') ?: 120);
+$bucket = sys_get_temp_dir() . '/dc99web-' . hash('sha256', $_SERVER['REMOTE_ADDR'] ?? '') . '-' . intdiv(time(), 60);
+$fh = @fopen($bucket, 'c+');
+if ($fh && flock($fh, LOCK_EX)) {
+    $n = (int)stream_get_contents($fh) + 1;
+    ftruncate($fh, 0); rewind($fh); fwrite($fh, (string)$n); fflush($fh); flock($fh, LOCK_UN); fclose($fh);
+    if ($n > $rate) { header('Retry-After: 60'); $fail(429, 'Too many pages at once. Wait a minute and try again.'); }
+    if (mt_rand(0, 199) === 0)   /* now and then, sweep last minutes' counters */
+        foreach (glob(sys_get_temp_dir() . '/dc99web-*') ?: [] as $old)
+            if (filemtime($old) < time() - 180) @unlink($old);
+}
 
 $u = (string)($_GET['u'] ?? '');
 $p = parse_url($u);
@@ -43,6 +60,7 @@ curl_setopt_array($ch, [
     CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => false, CURLOPT_ENCODING => '',
     CURLOPT_CONNECTTIMEOUT => 8, CURLOPT_TIMEOUT => 20, CURLOPT_HTTPHEADER => $send,
     CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+    CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,   /* only the IPv4 addresses checked above */
     CURLOPT_RESOLVE => [$host . ':' . $port . ':' . $ips[0]],   /* connect to the address that was checked above */
     CURLOPT_HEADERFUNCTION => function ($ch, $line) use (&$status, &$ctype, &$loc, &$cookies) {
         if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $m)) { $status = (int)$m[1]; $cookies = []; $loc = ''; $ctype = ''; }
@@ -58,9 +76,15 @@ if ($method === 'POST') {
     curl_setopt($ch, CURLOPT_POST, true);
     if (stripos($_SERVER['CONTENT_TYPE'] ?? '', 'multipart/form-data') !== false) {
         /* a file upload (e.g. a VMU save): PHP has already unpacked it, so send the same fields and files on */
-        $fields = $_POST;
+        /* cURL takes a flat list: name="a[]" / name="a[b]" fields come back from PHP as arrays, so flatten them again */
+        $fields = [];
+        $flat = function ($v, $k) use (&$flat, &$fields) {
+            if (is_array($v)) foreach ($v as $kk => $vv) $flat($vv, $k . '[' . $kk . ']');
+            else $fields[$k] = (string)$v;
+        };
+        foreach ($_POST as $k => $v) $flat($v, $k);
         foreach ($_FILES as $k => $f)
-            if (is_array($f) && is_string($f['tmp_name'] ?? null) && $f['tmp_name'] !== '')
+            if (is_array($f) && is_string($f['tmp_name'] ?? null) && $f['tmp_name'] !== '' && ($f['error'] ?? 1) === UPLOAD_ERR_OK)
                 $fields[$k] = new CURLFile($f['tmp_name'], $f['type'] ?: 'application/octet-stream', $f['name']);
         curl_setopt($ch, CURLOPT_POSTFIELDS, $fields);   /* (cURL writes its own multipart Content-Type) */
     } else {
