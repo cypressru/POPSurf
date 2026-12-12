@@ -59,7 +59,7 @@
 #define PS_CFG_IMAGE_TOTAL_PIXELS (2 * 1024 * 1024)
 
 #define PS_CFG_GLYPH_ATLAS        512
-#define PS_CFG_MAX_FONTS          4
+#define PS_CFG_MAX_FONTS          5   /* DC99 Web: 5 (POPSurf had 4); 512 KB of VRAM each */
 
 #define PS_CFG_HISTORY            16
 

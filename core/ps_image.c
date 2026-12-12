@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <malloc.h>
+#ifdef _arch_dreamcast
+#include <arch/arch.h>
+#include <unistd.h>
+#endif
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
@@ -111,14 +116,27 @@ static ps_entry *lookup(ps_image_cache *c, const char *url)
  * Padding is transparent, but the UVs never reach it: sampling stops at
  * u1/v1. Bilinear filtering would still bleed the edge, which is why the PVR
  * backend uses PVR_FILTER_NONE. */
+/* DC99 edition: pictures are shrunk to at most PS_TEX_MAX on their longer side as they become textures.
+ * Web pages of today serve 640-1500 pixel photos to show them 200 wide; at full size one of those is a 2 MB
+ * texture (padded to 1024x1024), and a handful of them used to run the Dreamcast out of memory. The page still
+ * lays the picture out at its real size - only the texture is smaller, and the PVR scales it back up. */
+#define PS_TEX_MAX 512
+
 static int upload_frame(ps_image_cache *c, ps_image_frame *out,
                         const unsigned char *rgba, int w, int h)
 {
-    int       pw = next_pow2(w);
-    int       ph = next_pow2(h);
+    int       tw = w, th = h, pw, ph;
     uint16_t *tex;
     int       x, y;
 
+    if(tw > PS_TEX_MAX || th > PS_TEX_MAX) {
+        if(w >= h) { tw = PS_TEX_MAX; th = (int)((long)h * PS_TEX_MAX / w); }
+        else       { th = PS_TEX_MAX; tw = (int)((long)w * PS_TEX_MAX / h); }
+        if(tw < 1) tw = 1;
+        if(th < 1) th = 1;
+    }
+    pw = next_pow2(tw);
+    ph = next_pow2(th);
     if(pw > PS_IMAGE_MAX_DIM || ph > PS_IMAGE_MAX_DIM)
         return -1;
 
@@ -126,16 +144,39 @@ static int upload_frame(ps_image_cache *c, ps_image_frame *out,
     if(!tex)
         return -1;
 
-    for(y = 0; y < h; y++) {
-        const unsigned char *src = rgba + (size_t)y * w * 4;
-        uint16_t            *dst = tex + (size_t)y * pw;
+    if(tw == w && th == h) {
+        for(y = 0; y < h; y++) {
+            const unsigned char *src = rgba + (size_t)y * w * 4;
+            uint16_t            *dst = tex + (size_t)y * pw;
 
-        for(x = 0; x < w; x++) {
-            unsigned r = src[0], g = src[1], b = src[2], a = src[3];
+            for(x = 0; x < w; x++) {
+                unsigned r = src[0], g = src[1], b = src[2], a = src[3];
 
-            dst[x] = (uint16_t)(((a >> 4) << 12) | ((r >> 4) << 8) |
-                                ((g >> 4) << 4) | (b >> 4));
-            src += 4;
+                dst[x] = (uint16_t)(((a >> 4) << 12) | ((r >> 4) << 8) |
+                                    ((g >> 4) << 4) | (b >> 4));
+                src += 4;
+            }
+        }
+    }
+    else {
+        /* box filter: each texel is the average of the source pixels it covers, so text and edges in a
+           shrunk picture stay smooth rather than going to sparkly nearest-pixel noise */
+        for(y = 0; y < th; y++) {
+            int       sy0 = (int)((long)y * h / th), sy1 = (int)((long)(y + 1) * h / th);
+            uint16_t *dst = tex + (size_t)y * pw;
+            if(sy1 <= sy0) sy1 = sy0 + 1;
+            for(x = 0; x < tw; x++) {
+                int      sx0 = (int)((long)x * w / tw), sx1 = (int)((long)(x + 1) * w / tw), sx, sy;
+                unsigned r = 0, g = 0, b = 0, a = 0, n;
+                if(sx1 <= sx0) sx1 = sx0 + 1;
+                for(sy = sy0; sy < sy1; sy++) {
+                    const unsigned char *src = rgba + ((size_t)sy * w + sx0) * 4;
+                    for(sx = sx0; sx < sx1; sx++, src += 4) { r += src[0]; g += src[1]; b += src[2]; a += src[3]; }
+                }
+                n = (unsigned)((sy1 - sy0) * (sx1 - sx0));
+                r /= n; g /= n; b /= n; a /= n;
+                dst[x] = (uint16_t)(((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
+            }
         }
     }
 
@@ -146,9 +187,42 @@ static int upload_frame(ps_image_cache *c, ps_image_frame *out,
     if(out->tex == PS_TEXTURE_NONE)
         return -1;
 
-    out->u1 = (float)w / (float)pw;
-    out->v1 = (float)h / (float)ph;
+    out->u1 = (float)tw / (float)pw;
+    out->v1 = (float)th / (float)ph;
     return 0;
+}
+
+/* DC99 edition: how much memory a new allocation could still get - what is free inside the heap plus what
+ * the heap can still grow by. A picture is only decoded when it fits with room to spare, so a big photo
+ * turns into an empty box instead of taking the whole browser down. */
+static long mem_free_bytes(void)
+{
+#ifdef _arch_dreamcast
+    struct mallinfo mi = mallinfo();
+    uint32_t top = (uint32_t)_arch_mem_top, brk = (uint32_t)sbrk(0);
+    return (long)mi.fordblks + (long)(top > brk ? top - brk : 0);
+#else
+    return 64L * 1024 * 1024;
+#endif
+}
+#define PS_IMAGE_RESERVE (1536L * 1024)   /* always left for the page, fonts and the network */
+
+static int fits_in_memory(const unsigned char *data, size_t len, int frames_guess)
+{
+    int  w = 0, h = 0, comp = 0;
+    long need;
+
+    if(!stbi_info_from_memory((const stbi_uc *)data, (int)len, &w, &h, &comp))
+        return 1;   /* (let the decoder give its own answer) */
+    if(w <= 0 || h <= 0 || w > PS_IMAGE_MAX_DIM || h > PS_IMAGE_MAX_DIM)
+        return 0;
+    /* RGBA result + the decoder's own working copy (PNG keeps a filtered copy of every row) + the texture */
+    need = (long)w * h * 4 * frames_guess + (long)w * h * (comp + 1) + 512L * 512 * 2;
+    if(need + PS_IMAGE_RESERVE > mem_free_bytes()) {
+        printf("popsurf: skipped a %dx%d picture - not enough memory free\n", w, h);
+        return 0;
+    }
+    return 1;
 }
 
 static int is_gif(const unsigned char *d, size_t len)
@@ -305,7 +379,9 @@ int ps_image_deliver(ps_image_cache *c, const char *url, int ok,
         return 0;
     }
 
-    if(is_gif((const unsigned char *)data, len))
+    if(!fits_in_memory((const unsigned char *)data, len, is_gif((const unsigned char *)data, len) ? 4 : 1))
+        rc = -1;
+    else if(is_gif((const unsigned char *)data, len))
         rc = decode_gif(c, &e->img, (const unsigned char *)data, len);
     else
         rc = decode_still(c, &e->img, (const unsigned char *)data, len);

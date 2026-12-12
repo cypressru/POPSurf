@@ -1,4 +1,6 @@
 /* litehtml document container and POPSurf element extensions. */
+#include "../dc99/dc99_upload.h"
+#include <kos.h>
 #include "ps_document.h"
 #include "../net/ps_url.h"
 
@@ -44,7 +46,8 @@ public:
     ps_paint      *paint() override { return m_paint; }
     ps_text_cache *text() override  { return m_text; }
 
-    void focus_control(litehtml::element *el) override { m_focus = el; }
+    void focus_control(litehtml::element *el) override { m_focus = el; m_focus_serial++; }
+    unsigned m_focus_serial = 0;   /* DC99 edition: counts clicks on form controls, so the shell can tell a click just focused one */
 
     long anim_ms() const override { return m_anim_ms; }
     int  click_x() const override { return m_click_x; }
@@ -311,6 +314,11 @@ public:
 
         /* The control's name is the only label we reliably have without
          * resolving <label for>, and it is usually descriptive enough. */
+        /* DC99 edition: a title="" or placeholder="" reads better than the
+         * field's internal name. */
+        const char *t = c->get_attr("title");
+        if(!t || !*t) t = c->get_attr("placeholder");
+        if(t && *t) { m_scratch2 = t; return m_scratch2.c_str(); }
         m_scratch2 = c->ctl_name().empty() ? std::string("Text")
                                            : c->ctl_name();
         return m_scratch2.c_str();
@@ -329,6 +337,73 @@ public:
     bool is_focused(const litehtml::element *el) const override
     {
         return m_focus == el;
+    }
+
+    /* DC99 edition: a file box asks the shell for a VMU save (dc99:vmupick), which comes back via set_focused_file */
+    void pick_file(litehtml::element *el) override
+    {
+        m_focus = el;
+        if(m_nav)
+            m_nav(m_nav_user, "dc99:vmupick", nullptr);
+    }
+    bool set_focused_file(const char *name, const char *data, size_t len, const char *dphead)
+    {
+        auto *c = psctl::control_of(m_focus);
+        if(!c || c->type() != psctl::CTL_FILE)
+            return false;
+        c->set_file(name, data, len);
+        c->m_dphead = dphead ? dphead : "";
+        return true;
+    }
+    static bool has_file_box(litehtml::element *el)
+    {
+        for(const auto &child : el->children()) {
+            auto *c = psctl::control_of(child.get());
+            if((c && c->type() == psctl::CTL_FILE) || has_file_box(child.get()))
+                return true;
+        }
+        return false;
+    }
+    /* multipart/form-data, which is what PHP's $_FILES reads: every named control, and each file box's VMU save */
+    void gather_multipart(litehtml::element *el, const std::string &bnd, std::string &out)
+    {
+        for(const auto &child : el->children()) {
+            auto *c = psctl::control_of(child.get());
+            if(c && c->successful()) {
+                out += "--" + bnd + "\r\nContent-Disposition: form-data; name=\"" + c->ctl_name() + "\"";
+                if(c->type() == psctl::CTL_FILE && c->m_dp) {
+                    /* What Dream Passport and PlanetWeb sent for <input type=VMFILE>: an ordinary text field holding
+                       "filename=..&fs=..&bl=..&tp=..&fl=..&of=..&tm=..", a blank line, then the file in base64 written
+                       with the Dreamcast browsers' own shuffled alphabet. Old upload scripts decode exactly this. */
+                    out += "\r\n\r\n";
+                    if(!c->file_data().empty()) {
+                        static const char dp[] = "AZOLYNdnETmP6ciS3ze9IyXBhDgfQq7l5batM4rpKJj8CusxRF+k2V0wUGo1vWH/";
+                        const std::string &d = c->file_data(); size_t i, col = 0;
+                        out += c->m_dphead + "\r\n\r\n";
+                        for(i = 0; i < d.size(); i += 3) {
+                            unsigned v = (unsigned char)d[i] << 16, n = d.size() - i;
+                            if(n > 1) v |= (unsigned char)d[i + 1] << 8;
+                            if(n > 2) v |= (unsigned char)d[i + 2];
+                            out += dp[(v >> 18) & 63]; out += dp[(v >> 12) & 63];
+                            out += n > 1 ? dp[(v >> 6) & 63] : '=';
+                            out += n > 2 ? dp[v & 63] : '=';
+                            if((col += 4) >= 76) { out += "\r\n"; col = 0; }
+                        }
+                    }
+                }
+                else if(c->type() == psctl::CTL_FILE) {
+                    std::string fn = c->ctl_value();
+                    if(!fn.empty()) fn += ".VMS";
+                    out += "; filename=\"" + fn + "\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+                    out += c->file_data();
+                }
+                else {
+                    out += "\r\n\r\n" + c->ctl_value();
+                }
+                out += "\r\n";
+            }
+            gather_multipart(child.get(), bnd, out);
+        }
     }
 
     /* Submits successful controls to the owning form, or resets them. */
@@ -354,6 +429,28 @@ public:
         const char *method = form->get_attr("method", "get");
         std::string query;
         bool        post = method && (method[0] == 'p' || method[0] == 'P');
+
+        /* DC99 edition: a form with a file box (or enctype=multipart/form-data) goes up as a file upload */
+        {
+            const char *enc = form->get_attr("enctype", "");
+            if(post && ((enc && strstr(enc, "multipart")) || has_file_box(form.get()))) {
+                char bb[48];
+                snprintf(bb, sizeof bb, "----POPSurfDC%08lx", (unsigned long)timer_ms_gettime64());
+                std::string bnd = bb, body;
+                gather_multipart(form.get(), bnd, body);
+                auto *btn = psctl::control_of(from);
+                if(btn && !btn->ctl_name().empty())
+                    body += "--" + bnd + "\r\nContent-Disposition: form-data; name=\"" + btn->ctl_name() + "\"\r\n\r\n" + btn->ctl_value() + "\r\n";
+                body += "--" + bnd + "--\r\n";
+                std::string target = (action && *action) ? action : (m_have_base ? m_base.path : "/");
+                std::string abs, ct = "multipart/form-data; boundary=" + bnd;
+                if(m_nav && resolve(target.c_str(), nullptr, abs)) {
+                    dc99_upload_set(body.data(), body.size(), ct.c_str());
+                    m_nav(m_nav_user, abs.c_str(), DC99_UPLOAD_BODY);
+                }
+                return;
+            }
+        }
 
         gather(form.get(), query);
 
@@ -442,6 +539,11 @@ public:
 
         if(px < PS_MIN_FONT_PX)
             px = PS_MIN_FONT_PX;
+        /* DC99 Web: only a few sizes fit in video memory at once, so sizes snap to a short ladder
+           (a page asking for 13, 14 and 15 px shares one atlas instead of filling the table) */
+        {   static const int ladder[] = { 12, 14, 16, 20, 26, 32, 40 }; int i, best = ladder[0];
+            for(i = 0; i < (int)(sizeof ladder / sizeof ladder[0]); i++) if(abs(ladder[i] - px) < abs(best - px)) best = ladder[i];
+            if(px < 12) best = px < PS_MIN_FONT_PX ? PS_MIN_FONT_PX : px; px = best; }
 
         /* Family and weight are ignored: one face is baked, and synthesising
          * bold would change metrics without matching any real font. */
@@ -450,6 +552,8 @@ public:
         /* The font table is small and fixed. When it is full, fall back to the
          * default size rather than hand back a null the caller will not
          * expect. */
+        if(!f)
+            f = ps_text_font_nearest(m_text, px);   /* DC99 Web: the closest size already loaded, not always 16 */
         if(!f)
             f = ps_text_font(m_text, 16);
 
@@ -799,6 +903,13 @@ public:
             else if(t == "hidden")   ct = CTL_HIDDEN;
             else if(t == "file")     ct = CTL_FILE;
             else if(t == "image")    ct = CTL_SUBMIT;
+            /* DC99 edition: Dream Passport / PlanetWeb's own VMU upload box. Dreamcast-era sites used this rather than
+               type=file, and expect the save in the Dreamcast browsers' format (see gather_multipart) */
+            else if(t == "vmfile") {
+                auto c = std::make_shared<el_control>(doc, this, CTL_FILE);
+                c->m_dp = true;
+                return c;
+            }
 
             return std::make_shared<el_control>(doc, this, ct);
         }
@@ -881,6 +992,10 @@ public:
     {
         std::string abs;
 
+        if(m_nav && url && !strncmp(url, "dc99:", 5)) {   /* DC99 Web's own commands (dc99:protoweb, dc99:vmusave0...) pass straight up */
+            m_nav(m_nav_user, url, nullptr);
+            return;
+        }
         if(!m_nav || !resolve(url, nullptr, abs))
             return;
 
@@ -1660,6 +1775,9 @@ int ps_document_load_memory(ps_document *doc, const char *html, size_t len)
     doc->frames.clear();
     doc->focus_frame = 0;
 
+    /* DC99 edition: let the old page go before the new one is built, so the two never sit in memory together. */
+    doc->doc.reset();
+
     doc->doc = litehtml::document::createFromString(src.c_str(),
                                                     &doc->container);
     if(!doc->doc)
@@ -2207,6 +2325,11 @@ const char *ps_document_cursor_css(const ps_document *doc)
     return c ? c->cursor_css().c_str() : "";
 }
 
+unsigned ps_document_focus_serial(const ps_document *doc)
+{
+    return doc ? doc->container.m_focus_serial : 0;
+}
+
 int ps_document_focused_editable(const ps_document *doc)
 {
     return doc ? doc->container.focused_editable() : 0;
@@ -2220,6 +2343,14 @@ const char *ps_document_focused_value(const ps_document *doc)
 const char *ps_document_focused_label(const ps_document *doc)
 {
     return doc ? doc->container.focused_label() : "";
+}
+
+int ps_document_set_focused_file(ps_document *doc, const char *name, const char *data, size_t len, const char *dphead)
+{
+    if(!doc || !doc->container.set_focused_file(name, data, len, dphead))
+        return 0;
+    ps_document_relayout(doc);
+    return 1;
 }
 
 void ps_document_set_focused_value(ps_document *doc, const char *text)

@@ -98,6 +98,15 @@ static int bake_atlas(ps_text_cache *tc, ps_font *f, int px_size)
     return f->atlas == PS_TEXTURE_NONE ? -1 : 0;
 }
 
+/* DC99 Web: the resident size closest to px (when every atlas slot is taken), or NULL */
+ps_font *ps_text_font_nearest(ps_text_cache *tc, int px_size)
+{
+    int i, best = -1, bd = 1 << 30;
+    if(!tc) return NULL;
+    for(i = 0; i < PS_MAX_FONTS; i++) if(tc->fonts[i].used) { int d = abs(tc->fonts[i].px_size - px_size); if(d < bd) { bd = d; best = i; } }
+    return best >= 0 ? &tc->fonts[best] : NULL;
+}
+
 ps_font *ps_text_font(ps_text_cache *tc, int px_size)
 {
     ps_font *f;

@@ -309,6 +309,18 @@ namespace litehtml
         return output;
     }
 
+    /* POPSurf DC99 edition: outside <pre> and friends, a run of whitespace becomes ONE space element instead of
+       one per character. Every element costs about a kilobyte, and today's pages are indented HTML: dc99.net's
+       front page made ~20,000 of them and ran the Dreamcast out of memory. Collapsing is what the layout would
+       do with them anyway (white-space: normal); <pre>, <textarea>, <listing>, <xmp> and <plaintext> keep every
+       character. */
+    static int g_ps_pre_depth = 0;
+    static bool ps_keeps_space(const char* tag)
+    {
+        return !strcmp(tag, "pre") || !strcmp(tag, "textarea") || !strcmp(tag, "listing") ||
+               !strcmp(tag, "xmp") || !strcmp(tag, "plaintext");
+    }
+
     void document::create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root)
     {
         auto* node = static_cast<GumboNode*>(gnode);
@@ -341,10 +353,12 @@ namespace litehtml
                             ret = create_element(str.c_str(), attrs);
                         }
                     }
-                    if(!strcmp(tag, "script"))
+                    if(!strcmp(tag, "script") || !strcmp(tag, "style") || !strcmp(tag, "title"))   /* (POPSurf: style/title text was split into an element per word) */
                     {
                         parseTextNode = false;
                     }
+                    bool keeps = ps_keeps_space(tag);
+                    if(keeps) g_ps_pre_depth++;
                     if(ret)
                     {
                         elements_list child;
@@ -358,6 +372,7 @@ namespace litehtml
                         }
                         elements.push_back(ret);
                     }
+                    if(keeps) g_ps_pre_depth--;
                 } else
                 {
                     for(unsigned int i = 0; i < node->v.element.children.length; i++)
@@ -375,13 +390,17 @@ namespace litehtml
                     elements.push_back(std::make_shared<el_text>(node->v.text.text, shared_from_this()));
                 } else
                 {
+                    bool last_space = false;
                     m_container->split_text(
                         node->v.text.text,
-                        [this, &elements](const char* text) {
+                        [this, &elements, &last_space](const char* text) {
                             elements.push_back(std::make_shared<el_text>(text, shared_from_this()));
+                            last_space = false;
                         },
-                        [this, &elements](const char* text) {
-                            elements.push_back(std::make_shared<el_space>(text, shared_from_this()));
+                        [this, &elements, &last_space](const char* text) {
+                            if(g_ps_pre_depth > 0 || !last_space)
+                                elements.push_back(std::make_shared<el_space>(text, shared_from_this()));
+                            last_space = true;
                         });
                 }
             }
@@ -403,6 +422,11 @@ namespace litehtml
         case GUMBO_NODE_WHITESPACE:
             {
                 std::string str = node->v.text.text;
+                if(g_ps_pre_depth == 0)
+                {
+                    if(!str.empty())
+                        elements.push_back(std::make_shared<el_space>(str.find('\n') != std::string::npos ? "\n" : " ", shared_from_this()));
+                } else
                 for(size_t i = 0; i < str.length(); i++)
                 {
                     elements.push_back(std::make_shared<el_space>(str.substr(i, 1).c_str(), shared_from_this()));

@@ -146,11 +146,14 @@
  * title-safe line - which is why the margin appears twice here and the skirt
  * appears once. Centring in the whole band instead would push the controls
  * down into the part of the picture the tube throws away. */
-#define PS_BAR_ROW_H  44
+/* DC99 edition: a slim bar (56 lines instead of 86). The row is 30 tall and the skirt into the overscan is 14:
+   on a tube the controls still finish inside the picture most sets show, and on a flat screen the page gets the room. */
+#define PS_BAR_ROW_H  30
 #define PS_BAR_RULE   PS_STROKE
-#define PS_BAR_MARGIN 8
+#define PS_BAR_MARGIN 5
+#define PS_BAR_SKIRT  14
 #define PS_BAR_BAND_H (PS_BAR_RULE + PS_BAR_MARGIN + PS_BAR_ROW_H + \
-                       PS_BAR_MARGIN + PS_SAFE_Y)
+                       PS_BAR_MARGIN + PS_BAR_SKIRT)
 
 /* --- Screensaver -------------------------------------------------------- */
 

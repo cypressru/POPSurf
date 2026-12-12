@@ -1,3 +1,4 @@
+#include "../dc99/dc99_upload.h"
 #include "ps_loader.h"
 #include "ps_file.h"
 #include "ps_http.h"
@@ -37,6 +38,8 @@ struct ps_loader {
 
     int        running;
     int        in_flight;
+    int        paused;
+    uint64_t   last_breath;      /* DC99: finished downloads are waiting for the page; reported as idle until it takes them */
     kthread_t *thread;
 };
 
@@ -287,6 +290,22 @@ static void *loader_main(void *param)
             continue;
         }
 
+        /* DC99 edition: don't run ahead of the page. The page does nothing while a transfer is going (see the
+           quiesce note in main.c), so finished downloads used to pile up here until the very last one was in -
+           a site with several big pictures held all of them in memory at once and ran out. Past 768 KB waiting,
+           pause and report idle: the page wakes, takes and decodes them, and ps_loader_resume() carries on. */
+        if(!l->paused) {
+            size_t held = 0; int k, at = l->d_head;
+            for(k = 0; k < l->d_count; k++, at = (at + 1) % PS_LOADER_QUEUE_MAX) held += l->done[at].len;
+            if(held > 768 * 1024) l->paused = 1;
+        }
+        if(l->paused) {
+            mutex_unlock(&l->lock);
+            thd_sleep(20);
+            mutex_lock(&l->lock);
+            continue;
+        }
+
         job = l->queue[l->q_head];
         l->q_head = (l->q_head + 1) % PS_LOADER_QUEUE_MAX;
         l->q_count--;
@@ -331,17 +350,27 @@ static void *loader_main(void *param)
             ps_file_response_free(&fr);
         }
         else {
-            if(job.is_post)
+            if(job.is_post && !strcmp(job.body, DC99_UPLOAD_BODY)) {   /* DC99 edition: a file upload (binary multipart body) */
+                char *ub = NULL; size_t ul = 0; char ct[128];
+                if(dc99_upload_take(&ub, &ul, ct, sizeof ct)) { rc = ps_http_post(&u, ct, ub, ul, &resp); free(ub); }
+                else rc = ps_http_post(&u, NULL, "", 0, &resp);
+            }
+            else if(job.is_post)
                 rc = ps_http_post(&u, NULL, job.body, strlen(job.body), &resp);
             else if(job.kind == PS_JOB_BANK && PS_BANK_PARTS)
                 rc = fetch_parts(job.url, &resp);
             else if(job.kind == PS_JOB_BANK && PS_BANK_RANGED)
                 rc = fetch_ranged(&u, &resp);
-            else
+            else {
+                /* DC99 edition: a picture over 512 KB is a photo meant for a PC; skip it rather than spend
+                   the memory (it shows as an empty box with its alt text). */
+                ps_http_set_body_limit(job.kind == PS_JOB_IMAGE ? 512 * 1024 : 0);
                 rc = ps_http_get(&u, &resp);
+                ps_http_set_body_limit(0);
+            }
             if(rc == PS_HTTP_OK) {
                 res.status = resp.status;
-                if(resp.status == 200 && resp.body) {
+                if((resp.status == 200 || (resp.status >= 400 && job.kind == PS_JOB_PAGE)) && resp.body) {   /* DC99 Web: a site's own error page is still a page */
                     res.ok   = 1;
                     res.data = resp.body;
                     res.len  = resp.body_len;
@@ -353,6 +382,7 @@ static void *loader_main(void *param)
             }
             else {
                 printf("popsurf: %s: %s\n", job.url, ps_http_strerror(rc));
+                snprintf(res.err, sizeof res.err, "%s", ps_http_strerror(rc));
             }
         }
 
@@ -367,6 +397,18 @@ static void *loader_main(void *param)
             l->done[l->d_tail] = res;
             l->d_tail = (l->d_tail + 1) % PS_LOADER_QUEUE_MAX;
             l->d_count++;
+        }
+
+        /* DC99 edition: between downloads the adapter is idle, so let the page
+         * have a frame - the loading swirl turns, the pad is read, pictures
+         * that are in already appear. At most four times a second, so a page
+         * of thirty pictures isn't relaid out thirty times. */
+        if(l->q_count > 0 && !l->paused) {
+            uint64_t now = timer_ms_gettime64();
+            if(now - l->last_breath >= 250) {
+                l->paused = 1;
+                l->last_breath = now;
+            }
         }
     }
 
@@ -511,8 +553,30 @@ int ps_loader_pending(ps_loader *l)
         return 0;
 
     mutex_lock(&l->lock);
-    n = l->q_count + l->in_flight;
+    n = l->paused ? 0 : l->q_count + l->in_flight;
     mutex_unlock(&l->lock);
+    return n;
+}
+
+int ps_loader_busy(ps_loader *l)   /* DC99: jobs left, counting a pause as busy (for the loading swirl) */
+{
+    int n;
+    if(!l) return 0;
+    mutex_lock(&l->lock); n = l->q_count + l->in_flight + l->d_count; mutex_unlock(&l->lock);
+    return n;
+}
+
+void ps_loader_resume(ps_loader *l)
+{
+    if(!l) return;
+    mutex_lock(&l->lock); l->paused = 0; mutex_unlock(&l->lock);
+}
+
+int ps_loader_in_flight(ps_loader *l)
+{
+    int n;
+    if(!l) return 0;
+    mutex_lock(&l->lock); n = l->in_flight; mutex_unlock(&l->lock);
     return n;
 }
 
@@ -524,6 +588,7 @@ void ps_loader_cancel_all(ps_loader *l)
     mutex_lock(&l->lock);
 
     l->epoch++;
+    l->paused = 0;
     l->q_head = l->q_tail = l->q_count = 0;
 
     while(l->d_count) {
