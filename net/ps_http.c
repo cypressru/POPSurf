@@ -1,4 +1,16 @@
 #include "ps_http.h"
+#include "../dc99/dc99_net.h"
+#include "../dc99/dc99_cookies.h"
+/* DC99 Web: the page the request is really for (with https, the request itself goes to dc99.net) */
+static const ps_url *g_origin;
+static int g_origin_https;
+#ifndef DC99_TUNNEL_HOST
+#define DC99_TUNNEL_HOST "dc99.net"   /* the https helper (online/web.php) */
+#endif
+#define DC99_TUNNEL_PATH "/online/web.php?u="
+#ifndef DC99_TUNNEL_PORT
+#define DC99_TUNNEL_PORT 80
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -222,11 +234,10 @@ static int resolve_host(const char *host, int port, struct sockaddr_in *out)
     hints.ai_family   = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
 
-    if(getaddrinfo(host, portstr, &hints, &ai) != 0 || !ai)
-        return -1;
-
-    memcpy(out, ai->ai_addr, sizeof *out);
-    freeaddrinfo(ai);
+    /* DC99 Web: DC99's resolver - waits for the router, retries, falls back to public DNS, remembers what worked */
+    {   struct in_addr ia; (void)hints; (void)ai; (void)portstr;
+        if(dc99_net_resolve(host, &ia) != 0) return -1;
+        memset(out, 0, sizeof *out); out->sin_family = AF_INET; out->sin_port = htons((uint16_t)port); out->sin_addr = ia; }
 
     if(strlen(host) < sizeof g_dns[0].host) {
         /* Round-robin eviction. There is no TTL handling: a browser session on
@@ -317,6 +328,12 @@ static int send_all(int fd, const char *buf, size_t len)
  * otherwise have to thread it through untouched. */
 static char g_range[64];
 
+static const char *hostport(const ps_url *u)   /* DC99 Web: ":8080" when the port isn't the scheme's own (HTTP/1.1 wants it in Host) */
+{
+    static char b[8];
+    if(u->port == 80 || u->port <= 0) return "";
+    snprintf(b, sizeof b, ":%d", u->port); return b;
+}
 static int send_request(int fd, const ps_url *url, const char *method,
                         const char *content_type, const void *body,
                         size_t body_len)
@@ -354,12 +371,12 @@ static int send_request(int fd, const ps_url *url, const char *method,
     } else
         n = snprintf(req, sizeof req,
                      "%s %s HTTP/1.1\r\n"
-                     "Host: %s\r\n"
+                     "Host: %s%s\r\n"
                      "User-Agent: " PS_HTTP_USER_AGENT "\r\n"
                      "Accept: text/html,text/plain,image/gif,image/png,image/jpeg,*/*\r\n"
                      "Accept-Charset: utf-8, iso-8859-1\r\n"
                      "Connection: keep-alive\r\n",
-                     method, url->path, url->host);
+                     method, url->path, url->host, hostport(url));
 
     if(n < 0 || (size_t)n >= sizeof req)
         return -1;
@@ -370,6 +387,13 @@ static int send_request(int fd, const ps_url *url, const char *method,
         if(m < 0 || (size_t)(n + m) >= sizeof req)
             return -1;
         n += m;
+    }
+
+    if(g_origin) {   /* DC99 Web: cookies for the page's own site */
+        char ck[2048];
+        if(dc99_cookies_header(g_origin->host, g_origin->path, g_origin_https, ck, sizeof ck) && (size_t)n + strlen(ck) < sizeof req) {
+            memcpy(req + n, ck, strlen(ck) + 1); n += (int)strlen(ck);
+        }
     }
 
     if(body) {
@@ -506,6 +530,13 @@ static ps_http_result read_head(ps_reader *r, ps_resp_head *h)
             continue;
         }
 
+        if(g_origin && !strncasecmp(line, "Set-Cookie:", 11)) {   /* DC99 Web: keep the site's cookies */
+            const char *v = line + 11; while(*v == ' ' || *v == '\t') v++;
+            dc99_cookies_set(g_origin->host, g_origin->path, g_origin_https, v);
+            continue;
+        }
+        if(!strncasecmp(line, "Date:", 5)) { dc99_cookies_server_date(line + 5); continue; }
+
         header_value(line, "Location", h->location, sizeof h->location);
         header_value(line, "Content-Type", h->content_type,
                      sizeof h->content_type);
@@ -514,12 +545,18 @@ static ps_http_result read_head(ps_reader *r, ps_resp_head *h)
     return PS_HTTP_OK;
 }
 
+/* DC99 edition: the caller can set a smaller ceiling for the next requests (0 = the usual one). Pictures get
+ * a much smaller one than pages, so one oversized photo can't take the memory a page needs. */
+static size_t g_body_limit;
+void ps_http_set_body_limit(size_t max) { g_body_limit = max; }
+#define BODY_MAX (g_body_limit ? g_body_limit : (size_t)PS_HTTP_MAX_BODY)
+
 static ps_http_result read_body_length(ps_reader *r, ps_buf *b, size_t len)
 {
     g_body_got   = 0;
     g_body_total = len;
 
-    if(len > PS_HTTP_MAX_BODY)
+    if(len > BODY_MAX)
         return PS_HTTP_ERR_TOO_LARGE;
     if(buf_reserve(b, len, PS_HTTP_MAX_BODY) != 0)
         return PS_HTTP_ERR_MEMORY;
@@ -552,7 +589,7 @@ static ps_http_result read_body_chunked(ps_reader *r, ps_buf *b)
         if(chunk == 0)
             break;
 
-        if(b->len + chunk > PS_HTTP_MAX_BODY)
+        if(b->len + chunk > BODY_MAX)
             return PS_HTTP_ERR_TOO_LARGE;
         if(buf_reserve(b, b->len + chunk, PS_HTTP_MAX_BODY) != 0)
             return PS_HTTP_ERR_MEMORY;
@@ -593,7 +630,7 @@ static ps_http_result read_body_to_eof(ps_reader *r, ps_buf *b)
             break;
 
         avail = r->len - r->pos;
-        if(b->len + avail > PS_HTTP_MAX_BODY)
+        if(b->len + avail > BODY_MAX)
             return PS_HTTP_ERR_TOO_LARGE;
         if(buf_reserve(b, b->len + avail, PS_HTTP_MAX_BODY) != 0)
             return PS_HTTP_ERR_MEMORY;
@@ -622,16 +659,31 @@ static ps_http_result fetch_once(const ps_url *url, const char *method,
     ps_buf         resp_body = { NULL, 0, 0 };
     ps_http_result rc   = PS_HTTP_ERR_PROTOCOL;
 
-    if(!strcmp(url->scheme, "https"))
-        return PS_HTTP_ERR_TLS;
-    if(strcmp(url->scheme, "http"))
+    /* DC99 Web: https pages are fetched for us by dc99.net (the Dreamcast has no TLS of its own); the request goes there,
+       but cookies, redirects and the page's address all stay those of the real https site */
+    ps_url tun; const ps_url *wire = url; char keep_proxy[sizeof g_proxy.host]; int keep_port = g_proxy.port;
+    keep_proxy[0] = 0;
+    if(!strcmp(url->scheme, "https")) {
+        char full[PS_URL_MAX]; size_t o; const char *s; static const char hexd[] = "0123456789ABCDEF";
+        memset(&tun, 0, sizeof tun); strcpy(tun.scheme, "http"); strcpy(tun.host, DC99_TUNNEL_HOST); tun.port = DC99_TUNNEL_PORT;
+        if(url->port != 443) snprintf(full, sizeof full, "https://%s:%d%s", url->host, url->port, url->path); else snprintf(full, sizeof full, "https://%s%s", url->host, url->path);
+        o = (size_t)snprintf(tun.path, sizeof tun.path, "%s", DC99_TUNNEL_PATH);
+        for(s = full; *s && o + 4 < sizeof tun.path; s++) { unsigned char c = (unsigned char)*s;
+            if(isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') tun.path[o++] = (char)c; else { tun.path[o++] = '%'; tun.path[o++] = hexd[c >> 4]; tun.path[o++] = hexd[c & 15]; } }
+        if(*s) return PS_HTTP_ERR_URL;   /* (an address too long to pass along) */
+        tun.path[o] = 0; wire = &tun;
+        if(g_proxy.host[0]) { strcpy(keep_proxy, g_proxy.host); g_proxy.host[0] = 0; }   /* (Protoweb mode: https still goes to dc99.net) */
+    }
+    else if(strcmp(url->scheme, "http"))
         return PS_HTTP_ERR_URL;
+    g_origin = url; g_origin_https = wire != url;
+#define DC99_RESTORE() do { if(keep_proxy[0]) { strcpy(g_proxy.host, keep_proxy); g_proxy.port = keep_port; } g_origin = NULL; } while(0)
 
-    fd = get_connection(url, &rc);
-    if(fd < 0)
-        return rc;
+    fd = get_connection(wire, &rc);
+    if(fd < 0) { DC99_RESTORE(); return rc; }
 
-    if(send_request(fd, url, method, content_type, body, body_len) < 0) {
+    if(send_request(fd, wire, method, content_type, body, body_len) < 0) {
+        DC99_RESTORE();
         /* A pooled socket the origin closed while idle fails on write. That is
          * expected, not an error: drop it and try once on a fresh one. */
         conn_close();
@@ -647,8 +699,9 @@ static ps_http_result fetch_once(const ps_url *url, const char *method,
     if(rc != PS_HTTP_OK) {
         conn_close();
         if(allow_retry && r.eof && r.len == 0)
-            return fetch_once(url, method, content_type, body, body_len, out,
-                              location, location_max, 0);
+            { DC99_RESTORE(); return fetch_once(url, method, content_type, body, body_len, out,
+                              location, location_max, 0); }
+        DC99_RESTORE();
         return rc;
     }
 
@@ -667,6 +720,7 @@ static ps_http_result fetch_once(const ps_url *url, const char *method,
     if(rc != PS_HTTP_OK) {
         buf_free(&resp_body);
         conn_close();
+        DC99_RESTORE();
         return rc;
     }
 
@@ -685,6 +739,7 @@ static ps_http_result fetch_once(const ps_url *url, const char *method,
     out->total_len = h.range_total > 0 ? (size_t)h.range_total : 0;
     out->final_url = *url;
     strcpy(out->content_type, h.content_type);
+    DC99_RESTORE();
     return PS_HTTP_OK;
 }
 

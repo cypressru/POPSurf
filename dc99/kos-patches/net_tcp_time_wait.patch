@@ -1,0 +1,41 @@
+--- dc99web_bak/net_tcp_orig.c	2026-12-03 00:45:40.786535475 -0400
++++ kosbuild/KallistiOS/kernel/net/net_tcp.c	2026-12-03 00:45:40.806279388 -0400
+@@ -2672,6 +2672,22 @@
+ 
+ /* This implements the processing described for the synchronized states, as
+    described in pages 69-76 of the RFC. */
++/* DC99 edition: a socket in TIME-WAIT whose fd is already closed never touches
++   its buffers again (no data is accepted or sent in TIME-WAIT), so give the
++   128 KB back now instead of 30 s later. A browser loading a page of 30
++   pictures otherwise holds ~4 MB of dead buffers. */
++static void tcp_time_wait_release(struct tcp_sock *s) {
++    if(!(s->intflags & TCP_IFLAG_CANBEDEL))
++        return;
++    free(s->data.rcvbuf);
++    free(s->data.sndbuf);
++    s->data.rcvbuf = NULL;
++    s->data.sndbuf = NULL;
++    s->data.rcvbuf_cur_sz = s->data.rcvbuf_head = s->data.rcvbuf_tail = 0;
++    s->data.sndbuf_cur_sz = s->data.sndbuf_head = s->data.sndbuf_acked = s->data.sndbuf_tail = 0;
++    s->data.ooo_count = 0;
++}
++
+ static int process_pkt(netif_t *src, const struct in6_addr *srca,
+                        const struct in6_addr *dsta, const tcp_hdr_t *tcp,
+                        struct tcp_sock *s, uint16_t flags, size_t size) {
+@@ -2825,6 +2841,7 @@
+             if(ack == s->data.snd.nxt) {
+                 s->state = TCP_STATE_TIME_WAIT;
+                 s->data.timer = timer_ms_gettime64();
++                tcp_time_wait_release(s);
+                 break;
+             }
+             else {
+@@ -2968,6 +2985,7 @@
+             case TCP_STATE_FIN_WAIT_2:
+                 s->state = TCP_STATE_TIME_WAIT;
+                 s->data.timer = timer_ms_gettime64();
++                tcp_time_wait_release(s);
+                 break;
+ 
+             case TCP_STATE_TIME_WAIT:

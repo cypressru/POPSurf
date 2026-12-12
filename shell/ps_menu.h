@@ -21,18 +21,22 @@ typedef enum {
     PS_MENU_ADDRESS,
     PS_MENU_TOOLBAR,
     PS_MENU_QUIT,
+    PS_MENU_PROTOWEB,      /* DC99 Web: Protoweb mode on / off */
+    PS_MENU_COOKIES,       /* DC99 Web: forget every sign-in (cookies) */
 
     /* These carry a row with them; read it with ps_menu_index. */
     PS_MENU_GO_HISTORY,
     PS_MENU_GO_BOOKMARK,
     PS_MENU_BOOKMARK_ADD,
-    PS_MENU_BOOKMARK_DEL
+    PS_MENU_BOOKMARK_DEL,
+    PS_MENU_GO_VMUFILE     /* DC99 edition: a VMU save was chosen for a file box (row in ps_menu_index) */
 } ps_menu_action;
 
 typedef enum {
     PS_MENU_PAGE_ROOT = 0,
     PS_MENU_PAGE_HISTORY,
     PS_MENU_PAGE_BOOKMARKS,
+    PS_MENU_PAGE_VMU,      /* DC99 edition: "Send which save?" for a file box */
     PS_MENU_PAGE_COUNT
 } ps_menu_page;
 
@@ -53,6 +57,8 @@ typedef struct {
      * which meant a fresh session offered a step backwards it could not take;
      * an item that does nothing is worse than one that says it cannot. */
     int can_back;
+    int protoweb;   /* DC99 Web */
+    const char *quit_label;
     int can_fwd;
     int bar_shown;
 
@@ -63,6 +69,8 @@ typedef struct {
     const char *const *marks;
     int                marks_count;
     int                marks_full;
+    const char *const *vmu;          /* DC99 edition */
+    int                vmu_count;
     int                current_marked;
 
     /* Row an action refers to, resolved by ps_menu_input. Held separately from
@@ -99,6 +107,8 @@ void ps_menu_set_lists(ps_menu *m,
 
 /* Shows a message for a couple of seconds. */
 void ps_menu_toast(ps_menu *m, const char *text);
+/* DC99 edition: opens straight onto a list of VMU saves (labels borrowed until it closes) */
+void ps_menu_open_vmu(ps_menu *m, const char *const *labels, int count);
 
 void ps_menu_tick(ps_menu *m, int dt_ms);
 

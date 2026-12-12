@@ -37,6 +37,7 @@ typedef struct {
 
     int    ok;         /* non-zero when data is valid */
     int    status;     /* HTTP status, when there was one */
+    char   err[64];    /* DC99 Web: why it failed, in words */
     char  *data;       /* caller takes ownership and frees */
     size_t len;
 } ps_job_result;
@@ -62,6 +63,9 @@ int ps_loader_poll(ps_loader *l, ps_job_result *out);
 
 /* Requests in flight or waiting, for progress display. */
 int ps_loader_pending(ps_loader *l);
+void ps_loader_resume(ps_loader *l);
+int  ps_loader_busy(ps_loader *l);   /* DC99: the page has taken what was waiting; carry on downloading */
+int  ps_loader_in_flight(ps_loader *l);
 
 /* Abandons queued work, e.g. when navigating away mid-load. Results already
  * completed are discarded too. */

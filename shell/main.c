@@ -39,8 +39,19 @@
 #include "ps_jdc.h"
 #endif
 
-extern uint8 romdisk[];
-KOS_INIT_FLAGS(INIT_DEFAULT | INIT_NET);
+extern uint8_t romdisk[];
+/* DC99 Web: no INIT_NET - DC99's own connect code (dc99/dc99_net.c) brings up the BBA, W5500, LAN adapter or a DreamPi modem */
+KOS_INIT_FLAGS(INIT_DEFAULT);
+#include "../dc99/dc99_net.h"
+#include "../dc99/dc99_cookies.h"
+#include "../dc99/dc99_handoff.h"
+#include "../dc99/dc99_vmu.h"
+#include "../dc99/dc99_upload.h"
+#include <stdlib.h>
+static int  g_eat_a;                    /* DC99 edition: an A press the menu used */
+static int  g_dl_state;                 /* DC99 Web VMU download: 1 = "Downloading..." is on screen, 2 = fetch now */
+static char g_dl_url[1300];
+static char g_hand_url[1300];
 
 #define PS_VIEW_W 640
 #define PS_VIEW_H 480
@@ -63,6 +74,9 @@ static int page_h(void);
 static char g_default_bank[PS_URL_MAX];
 
 /* Avoid GD-ROM reads when no disc is present; they can retry indefinitely. */
+#ifndef PS_DISC_DIR
+#define PS_DISC_DIR "/cd/WEB"   /* when POPSurf is one of several programs on a disc (e.g. the DC99 DreamHub), its files live here */
+#endif
 static int disc_present(void)
 {
     int status = 0, disc_type = 0;
@@ -81,7 +95,9 @@ static const char *disc_root(void)
         fs_close(f);
         return "/pc";
     }
-    return disc_present() ? "/cd" : NULL;
+    if(!disc_present()) return NULL;
+    {   file_t d = fs_open(PS_DISC_DIR, O_RDONLY | O_DIR); if(d != FILEHND_INVALID) { fs_close(d); return PS_DISC_DIR; } }
+    return "/cd";
 }
 
 #ifdef PS_ASSET_BASE_URL
@@ -198,7 +214,8 @@ static char            g_bank_wanted[PS_URL_MAX];   /* bank being fetched */
 static int             g_bank_loading;              /* blocking overlay is up */
 static int             g_bank_frame_drawn;          /* overlay is on screen */
 static int             g_bank_arming;               /* overlay up, not fetching yet */
-static int             g_quiesce_drawn;             /* held frame is on screen */
+static int             g_quiesce_drawn;
+static unsigned        g_focus_at_down;             /* DC99: form-control click count at A down */             /* held frame is on screen */
 
 /* A navigation waits for one frame to reach the screen before its request is
  * issued. See begin_load_post. */
@@ -344,6 +361,10 @@ static int jkey_of(kbd_key_t k, kbd_region_t region, kbd_mods_t mods,
  * an applet built around keyDown/keyUp needs: a game holds a key down and
  * expects to keep moving until it comes up. Nothing happens when no applet
  * has focus, so the address bar and the on-screen keyboard are unaffected. */
+#define KQ_SIZE 32
+static struct { kbd_key_t key; char ch; int ctrl; } g_kq[KQ_SIZE];
+static volatile int g_kq_head, g_kq_tail;
+
 static void kbd_event(maple_device_t *dev, kbd_key_t key, key_state_t state,
                       kbd_mods_t mods, kbd_leds_t leds, void *ud)
 {
@@ -358,11 +379,63 @@ static void kbd_event(maple_device_t *dev, kbd_key_t key, key_state_t state,
         return;
 
     jk = jkey_of(key, ks ? ks->region : KBD_REGION_US, mods, leds);
-    if(!jk)
-        return;
-
-    if(ps_document_applet_key(g_doc, jk, state.is_down))
+    if(jk && ps_document_applet_key(g_doc, jk, state.is_down)) {
         page_dirty();
+        return;
+    }
+
+    /* DC99 edition: everything else goes to the browser itself - typing into
+     * fields and the address bar, and keys for getting around. Queued here and
+     * handled in the main loop, which owns the page. */
+    if(state.is_down) {
+        int n = (g_kq_head + 1) % KQ_SIZE;
+        if(n != g_kq_tail) {
+            g_kq[g_kq_head].key = key;
+            g_kq[g_kq_head].ch  = kbd_key_to_ascii(key, ks ? ks->region : KBD_REGION_US, mods, leds);
+            g_kq[g_kq_head].ctrl = (mods.raw & (KBD_MOD_LCTRL | KBD_MOD_RCTRL)) != 0;
+            g_kq_head = n;
+        }
+    }
+}
+
+/* ---------- DC99 Web: connecting with DC99's network code before the first page ---------- */
+static volatile int g_net_state = 0;   /* 0 connecting, 1 online, -1 failed */
+static int  g_net_shown = -2;
+static char g_net_stage_seen[96];
+static char g_net_page[2048];
+static const char *g_start_url;
+static void *net_thread(void *arg) { (void)arg; g_net_state = dc99_net_connect() == 0 ? 1 : -1; return NULL; }
+static void net_start(void) { g_net_state = 0; g_net_shown = -2; g_net_stage_seen[0] = 1; thd_create(1, net_thread, NULL); }
+static const char DC99_PAGE_HEAD[] =
+    "<html><head><style>body{background:#0c0e11;color:#ece8e1;font-size:16px;margin:0}"
+    ".bar{background:#14171c;border-bottom:2px solid #ff7b00;padding:14px 20px}.bar b{color:#ff7b00}"
+    ".card{background:#14171c;border:1px solid #262b33;margin:40px 40px;padding:20px 24px}"
+    "h1{font-size:22px;color:#ece8e1;margin:0 0 10px 0}p{color:#8d94a0;margin:6px 0}"
+    "a{color:#ff7b00}.btn{background:#ff7b00;color:#0c0e11;padding:6px 14px;text-decoration:none}</style></head><body>"
+    "<div class='bar'><b>&gt;</b> POPSURF</div>";
+static void show_html(const char *html, size_t len, const char *base);
+static void begin_load(const char *url);
+static void pump_net(void)
+{
+    if(g_net_state == 0) {
+        const char *st = dc99_net_stage();
+        if(strncmp(st, g_net_stage_seen, sizeof g_net_stage_seen - 1)) {
+            snprintf(g_net_stage_seen, sizeof g_net_stage_seen, "%s", st);
+            snprintf(g_net_page, sizeof g_net_page, "%s<div class='card'><h1>Connecting...</h1><p>%s</p>"
+                     "<p>Using your Broadband Adapter, W5500, LAN adapter or DreamPi.</p></div></body></html>",
+                     DC99_PAGE_HEAD, st[0] ? st : "Starting the network");
+            show_html(g_net_page, strlen(g_net_page), NULL);
+        }
+        return;
+    }
+    if(g_net_shown == g_net_state) return;
+    g_net_shown = g_net_state;
+    if(g_net_state > 0) { printf("dc99web: online (%s)\n", dc99_net_how()); begin_load(g_start_url); return; }
+    snprintf(g_net_page, sizeof g_net_page, "%s<div class='card'><h1>Could not connect</h1><p>%s</p>"
+             "<p>Check the cable or the DreamPi, then try again.</p>"
+             "<p><a class='btn' href='dc99:retry'>Try again</a></p></div></body></html>",
+             DC99_PAGE_HEAD, dc99_net_error()[0] ? dc99_net_error() : "No network adapter answered.");
+    show_html(g_net_page, strlen(g_net_page), NULL);
 }
 
 static const char *g_offline_html =
@@ -412,7 +485,9 @@ static int url_is_adx(const char *url)
  * finished the last one, before anything is drawn, so the address bar never
  * shows where you were and a chain becomes a freeze rather than a sequence of
  * pages. A short floor keeps it visibly a redirect. */
+#ifndef PS_REFRESH_MAX_HOPS
 #define PS_REFRESH_MAX_HOPS 8
+#endif
 #define PS_REFRESH_MIN_MS   250
 
 static void begin_load(const char *url);
@@ -815,6 +890,13 @@ static void on_navigate(void *user, const char *url, const char *post_body)
 /* Starts a navigation. Returns immediately; the page arrives via the loader. */
 static void begin_load_post(const char *url, const char *body)
 {
+    if(!body && dc99_vmu_is_download(url)) {   /* DC99 Web: a VMU file - downloaded and offered for the VMU, not shown */
+        snprintf(g_dl_url, sizeof g_dl_url, "%s", url);
+        ps_loader_cancel_all(g_loader); g_dl_state = 1;
+        snprintf(g_net_page, sizeof g_net_page, "%s<div class='card'><h1>Downloading...</h1><p>%s</p></div></body></html>", DC99_PAGE_HEAD, url);
+        show_html(g_net_page, strlen(g_net_page), NULL);
+        return;
+    }
     /* Anything still in flight belongs to the page we are leaving. */
     ps_loader_cancel_all(g_loader);
     deferred_drop();
@@ -1153,7 +1235,16 @@ static void pump_loader(void)
             }
             else {
                 printf("popsurf: page failed (HTTP %d)\n", res.status);
-                show_html(g_offline_html, strlen(g_offline_html), NULL);
+                {   /* DC99 Web: say what went wrong, in the DC99 look */
+                    char why[96];
+                    if(res.err[0]) snprintf(why, sizeof why, "%s", res.err);
+                    else if(res.status) snprintf(why, sizeof why, "The site answered with error %d.", res.status);
+                    else strcpy(why, "The page could not be loaded.");
+                    snprintf(g_net_page, sizeof g_net_page, "%s<div class='card'><h1>Could not open this page</h1><p>%s</p><p style='color:#626a76'>%s</p>"
+                             "<p><a class='btn' href='%s'>Try again</a> &nbsp; <a href='" PS_HOME_URL "'>Start page</a></p></div></body></html>",
+                             DC99_PAGE_HEAD, why, g_current, g_current);
+                    show_html(g_net_page, strlen(g_net_page), NULL);
+                }
                 ps_menu_toast(&g_menu, "Could not load page");
 
                 /* The step still happened as far as history is concerned - the
@@ -1338,6 +1429,9 @@ static void pump_loader(void)
     /* Quiet again: decode everything that was held back. */
     if(g_deferred_count && ps_loader_pending(g_loader) == 0)
         deferred_flush();
+
+    /* DC99 edition: if the loader paused because downloads were piling up, they have all been taken now. */
+    ps_loader_resume(g_loader);
 }
 
 /* Three dots cycling, drawn bottom-right inside title-safe.
@@ -1518,6 +1612,7 @@ int main(int argc, char **argv)
      * this rate and keeps the console honest. */
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("popsurf: main entered\n");
+    dc99_handoff_init();   /* DC99 Web: a first page / a way back, handed over by whoever started us */
 
     /* A+B+X+Y+Start ends the program, the standard Dreamcast combination.
      *
@@ -1579,6 +1674,7 @@ int main(int argc, char **argv)
     /* Before the first page loads, so a bookmark can be the first thing you
      * navigate to. Needs the maple bus, which KOS has up by now. */
     ps_marks_init(&g_marks);
+    dc99_cookies_load();   /* DC99 Web: sign-ins kept on the VMU */
 
     /* Whether the network came up decides which boot-asset source can work at
      * all, so it is worth one line before either is tried. */
@@ -1683,7 +1779,10 @@ int main(int argc, char **argv)
      * rest of its settings. KOS drops dcload's argv, so a file next to the
      * assets is the only way to say it; absent, which is every ordinary boot,
      * this is NULL. */
-    begin_load(g_boot_url ? g_boot_url : PS_HOME_URL);
+    g_start_url = g_boot_url ? g_boot_url : PS_HOME_URL;
+    if(dc99_handoff_start_url(g_hand_url, sizeof g_hand_url)) g_start_url = g_hand_url;
+    g_menu.quit_label = dc99_handoff_has_return() ? "Back to DreamHub" : "Quit";
+    net_start();   /* the first page loads once DC99's connect finishes (pump_net) */
 
 #ifdef PS_OSK_DEMO
     /* Raises the keyboard at boot so its look can be captured without a
@@ -1705,6 +1804,8 @@ int main(int argc, char **argv)
         int             max_scroll, pending;
         int             on_bar = 0;
         int             saver_up = 0, ui_live = 1;
+        int             wheel = 0, mouse_act = 0;              /* DC99: mouse */
+        int             kb_up = 0, kb_down = 0, kb_a = 0, kb_b = 0, kb_commit = 0, kb_cancel = 0;   /* DC99: keyboard */
         ps_rect         hover;
 
         last_ms = now_ms;
@@ -1833,7 +1934,7 @@ int main(int argc, char **argv)
         /* Both surfaces show the same two facts, so they are told once, here,
          * rather than each working them out. */
         ps_bar_set_nav(&g_bar, can_go_back(), can_go_forward());
-        ps_bar_set_loading(&g_bar, g_loading_page);
+        ps_bar_set_loading(&g_bar, g_loading_page || ps_loader_busy(g_loader) > 0);
         ps_menu_set_state(&g_menu, can_go_back(), can_go_forward(),
                           ps_bar_is_visible(&g_bar));
         refresh_menu_lists();
@@ -1858,6 +1959,32 @@ int main(int argc, char **argv)
             }
         }
 
+        /* DC99 edition: the Dreamcast mouse. It moves the same pointer the
+         * stick does; left button = A, right button = the menu (START), side
+         * button = back (B), and the wheel scrolls. */
+        {
+            maple_device_t *md = maple_enum_type(0, MAPLE_FUNC_MOUSE);
+            mouse_state_t  *ms = md ? (mouse_state_t *)maple_dev_status(md) : NULL;
+
+            mouse_act = 0;
+            if(ms) {
+                if(ms->dx || ms->dy) {
+                    g_cursor.x += ms->dx;
+                    g_cursor.y += ms->dy;
+                    if(g_cursor.x < 0) g_cursor.x = 0;
+                    if(g_cursor.y < 0) g_cursor.y = 0;
+                    if(g_cursor.x > g_cursor.view_w - 1) g_cursor.x = (float)(g_cursor.view_w - 1);
+                    if(g_cursor.y > g_cursor.view_h - 1) g_cursor.y = (float)(g_cursor.view_h - 1);
+                    mouse_act = 1;
+                }
+                if(ms->buttons & MOUSE_LEFTBUTTON)  a = 1;
+                if(ms->buttons & MOUSE_RIGHTBUTTON) start = 1;
+                if(ms->buttons & MOUSE_SIDEBUTTON)  b = 1;
+                wheel = ms->dz;
+                if(wheel || ms->buttons) mouse_act = 1;
+            }
+        }
+
         /* Screensaver.
          *
          * Any button, either trigger or a real stick deflection counts as
@@ -1872,7 +1999,7 @@ int main(int argc, char **argv)
         {
             int busy = media_is_playing() || g_loading_page ||
                        g_bank_loading || ps_loader_pending(g_loader) > 0;
-            int any  = a || b || start || up || down || left || right ||
+            int any  = a || b || start || up || down || left || right || mouse_act || g_kq_head != g_kq_tail ||
                        x_btn || y ||
                        ltrig > 32 || rtrig > 32 ||
                        joyx > PS_CURSOR_DEADZONE ||
@@ -1889,6 +2016,56 @@ int main(int argc, char **argv)
              * end of the frame, so holding it down does not fire an edge on
              * the next one either. */
             ui_live = !saver_up && !was;
+        }
+
+        /* DC99 edition: the Dreamcast keyboard. Typing goes into the on-screen
+         * keyboard's text (or opens it on the focused field); Enter sends, Esc
+         * cancels. On a page: arrows/PgUp/PgDn/Space/Home/End scroll,
+         * Backspace goes back, F5 reloads, Ctrl+L or F6 types an address, Esc
+         * opens the menu. In the menu: arrows, Enter and Esc. */
+        while(g_kq_tail != g_kq_head) {
+            kbd_key_t k    = g_kq[g_kq_tail].key;
+            int       ch   = (unsigned char)g_kq[g_kq_tail].ch;
+            int       ctrl = g_kq[g_kq_tail].ctrl;
+            int       printable = ch >= 32 && ch < 127 && !ctrl;
+
+            g_kq_tail = (g_kq_tail + 1) % KQ_SIZE;
+            if(!ui_live)
+                continue;
+            if(ps_osk_is_open(&g_osk)) {
+                if(k == KBD_KEY_ENTER) kb_commit = 1;
+                else if(k == KBD_KEY_ESCAPE) kb_cancel = 1;
+                else if(k == KBD_KEY_BACKSPACE) { if(g_osk.len > 0) g_osk.text[--g_osk.len] = 0; }
+                else if(printable && g_osk.len < PS_OSK_TEXT_MAX - 1) { g_osk.text[g_osk.len++] = (char)ch; g_osk.text[g_osk.len] = 0; }
+                continue;
+            }
+            if(ps_menu_is_open(&g_menu)) {
+                if(k == KBD_KEY_UP) kb_up = 1;
+                else if(k == KBD_KEY_DOWN) kb_down = 1;
+                else if(k == KBD_KEY_ENTER) kb_a = 1;
+                else if(k == KBD_KEY_ESCAPE || k == KBD_KEY_BACKSPACE) kb_b = 1;
+                continue;
+            }
+            if((printable || k == KBD_KEY_ENTER) && ps_document_focused_editable(g_doc)) {
+                g_osk_is_address = 0;
+                ps_osk_open(&g_osk, ps_document_focused_label(g_doc), ps_document_focused_value(g_doc));
+                if(printable && g_osk.len < PS_OSK_TEXT_MAX - 1) { g_osk.text[g_osk.len++] = (char)ch; g_osk.text[g_osk.len] = 0; }
+                continue;
+            }
+            switch(k) {
+            case KBD_KEY_F6: open_address(); break;
+            case KBD_KEY_L: if(ctrl) open_address(); break;
+            case KBD_KEY_ESCAPE: ps_menu_toggle(&g_menu); break;
+            case KBD_KEY_BACKSPACE: if(!g_bank_loading) nav_history(-1); break;
+            case KBD_KEY_F5: begin_load(g_current); break;
+            case KBD_KEY_DOWN: g_scroll_y += PS_SCROLL_STEP * 3; page_dirty(); break;
+            case KBD_KEY_UP: g_scroll_y -= PS_SCROLL_STEP * 3; page_dirty(); break;
+            case KBD_KEY_PGDOWN: case KBD_KEY_SPACE: g_scroll_y += page_h() - 40; page_dirty(); break;
+            case KBD_KEY_PGUP: g_scroll_y -= page_h() - 40; page_dirty(); break;
+            case KBD_KEY_HOME: g_scroll_y = 0; page_dirty(); break;
+            case KBD_KEY_END: g_scroll_y = g_doc_height; page_dirty(); break;
+            default: break;
+            }
         }
 
         /* Y raises the keyboard on whatever is focused, or on the address bar
@@ -1927,6 +2104,8 @@ int main(int argc, char **argv)
             oin.start = start && !prev_start;
 
             res = ps_osk_update(&g_osk, &oin, dt_ms);
+            if(kb_commit) res = PS_OSK_COMMIT;            /* DC99: Enter on the keyboard */
+            else if(kb_cancel) res = PS_OSK_CANCEL;     /* DC99: Esc */
 
             if(res == PS_OSK_COMMIT) {
                 if(g_osk_is_address) {
@@ -1982,9 +2161,11 @@ int main(int argc, char **argv)
         else if(ps_menu_is_open(&g_menu)) {
             /* The menu swallows input so the page never sees a click meant for
              * it, and the cursor holds still underneath. */
-            ps_menu_action act = ps_menu_input(&g_menu, up && !prev_up,
-                                               down && !prev_down,
-                                               a && !prev_a, b && !prev_b);
+            if(!a) g_eat_a = 0;
+            if(a && !prev_a) g_eat_a = 1;   /* DC99 edition: this A belongs to the menu - its release must not click the page under it */
+            ps_menu_action act = ps_menu_input(&g_menu, (up && !prev_up) || kb_up,
+                                               (down && !prev_down) || kb_down,
+                                               (a && !prev_a) || kb_a, (b && !prev_b) || kb_b);
 
             switch(act) {
             case PS_MENU_BACK:
@@ -2024,7 +2205,24 @@ int main(int argc, char **argv)
             case PS_MENU_BOOKMARK_DEL:
                 unbookmark_current();
                 break;
+            case PS_MENU_GO_VMUFILE: {   /* DC99 edition: put the chosen save in the file box */
+                char nm[16]; char *data = NULL; size_t len = 0;
+                if(dc99_vmu_read(ps_menu_index(&g_menu), nm, sizeof nm, &data, &len) == 0) {
+                    char hd[160]; dc99_vmu_dpheader(ps_menu_index(&g_menu), hd, sizeof hd);
+                    if(ps_document_set_focused_file(g_doc, nm, data, len, hd)) { char t[64]; page_dirty(); snprintf(t, sizeof t, "%s ready to send", nm); ps_menu_toast(&g_menu, t); }
+                    free(data);
+                }
+                else ps_menu_toast(&g_menu, "Could not read that save");
+                break;
+            }
+            case PS_MENU_PROTOWEB:
+                strcpy(g_pending, g_menu.protoweb ? "dc99:normal" : "dc99:protoweb"); g_have_pending = 1;
+                break;
+            case PS_MENU_COOKIES:
+                dc99_cookies_clear(); ps_menu_toast(&g_menu, "Signed out everywhere (cookies cleared)");
+                break;
             case PS_MENU_QUIT:
+                dc99_handoff_go_back();   /* DC99 Web: back to the DreamHub menu (or whatever started us) */
                 goto done;
             default:
                 break;
@@ -2094,6 +2292,10 @@ int main(int argc, char **argv)
                     g_scroll_y += PS_SCROLL_STEP;
                 if(up)
                     g_scroll_y -= PS_SCROLL_STEP;
+                if(wheel) {   /* DC99: mouse wheel */
+                    g_scroll_y += wheel * PS_SCROLL_STEP * 4;
+                    page_dirty();
+                }
             }
 
             max_scroll = g_doc_height - page_h();
@@ -2153,10 +2355,11 @@ int main(int argc, char **argv)
                  * is a program with its own idea of what a click means, and
                  * letting the page follow a link underneath it would be the
                  * same bug as a click passing through a form control. */
-                if(!g_bank_loading && a && !prev_a) {
+                if(!g_bank_loading && a && !prev_a && !g_eat_a) {
                     if(!ps_document_applet_input(g_doc, ps_cursor_x(&g_cursor),
                                                  ps_cursor_y(&g_cursor),
                                                  g_scroll_y, 1, 0)) {
+                        g_focus_at_down = ps_document_focus_serial(g_doc);
                         if(ps_document_mouse_down(g_doc,
                                                   ps_cursor_x(&g_cursor),
                                                   ps_cursor_y(&g_cursor),
@@ -2164,7 +2367,8 @@ int main(int argc, char **argv)
                             page_dirty();
                     }
                 }
-                if(!g_bank_loading && !a && prev_a) {
+                if(!a && prev_a && g_eat_a) g_eat_a = 0;
+                else if(!g_bank_loading && !a && prev_a) {
                     if(!ps_document_applet_input(g_doc, ps_cursor_x(&g_cursor),
                                                  ps_cursor_y(&g_cursor),
                                                  g_scroll_y, 0, 0)) {
@@ -2172,6 +2376,16 @@ int main(int argc, char **argv)
                                                 ps_cursor_y(&g_cursor),
                                                 g_scroll_y))
                             page_dirty();
+                        /* DC99 edition: A on a text box opens the keyboard
+                         * straight away, instead of only selecting the box
+                         * and waiting for Y. */
+                        if(ps_document_focus_serial(g_doc) != g_focus_at_down &&
+                           ps_document_focused_editable(g_doc) &&
+                           !ps_osk_is_open(&g_osk) && !g_loading_page) {
+                            g_osk_is_address = 0;
+                            ps_osk_open(&g_osk, ps_document_focused_label(g_doc),
+                                        ps_document_focused_value(g_doc));
+                        }
                     }
                 }
             }
@@ -2245,6 +2459,40 @@ int main(int argc, char **argv)
         if(g_bank_loading)
             g_have_pending = 0;
 
+        pump_net();
+        if(dc99_cookies_pump(g_loading_page || ps_loader_pending(g_loader)) < 0) ps_menu_toast(&g_menu, "Could not save sign-ins to the VMU");
+        g_menu.protoweb = ps_http_proxy_host()[0] != 0;
+        /* DC99 Web: VMU downloads (.VMI / .VMS / .DCI) - a page of their own, not a navigation */
+        if(g_dl_state == 1) g_dl_state = 2;   /* (one frame with "Downloading..." on screen first) */
+        else if(g_dl_state == 2 && !ps_loader_pending(g_loader)) {
+            static char pg[4096];
+            g_dl_state = 0; dc99_vmu_prepare(g_dl_url, DC99_PAGE_HEAD, pg, sizeof pg); show_html(pg, strlen(pg), NULL);
+        }
+        if(g_have_pending && !strcmp(g_pending, "dc99:vmupick")) {   /* DC99 edition: a file box - list the VMU saves */
+            int n = dc99_vmu_list();
+            ps_menu_open_vmu(&g_menu, dc99_vmu_labels(), n);
+            g_have_pending = 0;
+        }
+        if(g_have_pending && !strncmp(g_pending, "dc99:vmu", 8)) {
+            static char pg[2048];
+            if(!strncmp(g_pending, "dc99:vmusave", 12)) { dc99_vmu_save(atoi(g_pending + 12), DC99_PAGE_HEAD, pg, sizeof pg); show_html(pg, strlen(pg), NULL); }
+            else { dc99_vmu_cancel(); begin_load(g_current[0] ? g_current : PS_HOME_URL); }
+            g_have_pending = 0;
+        }
+        if(g_have_pending && !strncmp(g_pending, "dc99:", 5)) {   /* DC99 Web's own commands, from its pages */
+            if(!strcmp(g_pending, "dc99:retry") && g_net_state < 0) net_start();
+            else if(!strcmp(g_pending, "dc99:protoweb")) {   /* Protoweb: the restored 1990s web, through its own proxy */
+                ps_http_disconnect(); ps_http_set_proxy("wayback.protoweb.org", 7851);
+                ps_menu_toast(&g_menu, "Protoweb mode: on (START > menu > Normal web to leave)");
+                g_have_pending = 0; begin_load("http://welcome.inode.com/");
+            }
+            else if(!strcmp(g_pending, "dc99:normal")) {
+                ps_http_disconnect(); ps_http_set_proxy(NULL, 0);
+                ps_menu_toast(&g_menu, "Normal web");
+                g_have_pending = 0; begin_load(PS_HOME_URL);
+            }
+            g_have_pending = 0;
+        }
         if(g_have_pending) {
             char url[PS_URL_MAX];
             char body[PS_LOADER_BODY_MAX];

@@ -1,3 +1,5 @@
+#include <malloc.h>
+#include <cstdlib>
 /* Host-side layout probe: lay out a document and print the box tree.
  *
  * litehtml is portable C++, so layout questions do not need a Dreamcast to
@@ -115,6 +117,12 @@ int main(int argc, char** argv)
     ss << in.rdbuf();
     std::string html = ss.str();
 
+    if(getenv("LOOPTEST")) {   /* leak check: lay the page out again and again */
+        int n = atoi(getenv("LOOPTEST"));
+        for(int i = 0; i < n; i++) { double hh; layout_once(html, width, true, -1, &hh);
+            struct mallinfo2 mi = mallinfo2(); std::printf("%d used %zu\n", i, mi.uordblks); }
+        return 0;
+    }
     if(compare) {
         double h_off = 0, h_on = 0;
         double off = layout_once(html, width, false, -1, &h_off);
