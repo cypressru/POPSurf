@@ -23,7 +23,6 @@ typedef enum {
     PS_MENU_QUIT,
     PS_MENU_PROTOWEB,      /* DC99 Web: Protoweb mode on / off */
     PS_MENU_COOKIES,       /* DC99 Web: forget every sign-in (cookies) */
-    PS_MENU_HTTPS_HELPER,  /* DC99 Web: the dc99.net https helper on / off */
 
     /* These carry a row with them; read it with ps_menu_index. */
     PS_MENU_GO_HISTORY,
@@ -59,7 +58,6 @@ typedef struct {
      * an item that does nothing is worse than one that says it cannot. */
     int can_back;
     int protoweb;   /* DC99 Web */
-    int https_helper;   /* DC99 Web: helper state, for the row's label */
     const char *quit_label;
     int can_fwd;
     int bar_shown;

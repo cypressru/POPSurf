@@ -24,9 +24,8 @@ current implementation, not a roadmap.
 
 ## Limitations
 
-- No TLS 1.3. Sites that only offer TLS 1.3 can be opened through the optional
-  dc99.net helper, which the user turns on from the menu; that leg is plain
-  HTTP (see [`dc99/README.md`](../dc99/README.md))
+- No TLS 1.3. Sites that only offer TLS 1.3 do not open
+- Very large pages are cut short to fit in memory (a toast says so)
 - File controls send VMU saves only
 - No JavaScript runtime
 - SWF and Java support are compatibility subsets, not complete implementations

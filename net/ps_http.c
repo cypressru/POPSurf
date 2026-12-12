@@ -2,24 +2,7 @@
 #include "../dc99/dc99_net.h"
 #include "../dc99/dc99_cookies.h"
 
-/* DC99 edition: the https helper (dc99/online-web.php). The Dreamcast talks to
- * it in plain HTTP and it fetches the https page, so the page, its cookies and
- * anything typed into its forms cross the network unencrypted and pass through
- * that server. It is therefore off unless the user turns it on, and even then
- * only used when the console's own TLS cannot open the site (TLS 1.3-only
- * servers, certificate chains BearSSL cannot follow). */
-#ifndef DC99_TUNNEL_HOST
-#define DC99_TUNNEL_HOST "dc99.net"
-#endif
-#define DC99_TUNNEL_PATH "/online/web.php?u="
-#ifndef DC99_TUNNEL_PORT
-#define DC99_TUNNEL_PORT 80
-#endif
-static int g_https_helper;
-
-/* The page a request is really for, so its cookies are the ones sent and kept.
- * Through the helper the socket goes to dc99.net, but the cookies, redirects
- * and address stay the https site's own. */
+/* The page a request is really for, so its cookies are the ones sent and kept. */
 static const ps_url *g_origin;
 static int           g_origin_secure;
 
@@ -279,10 +262,6 @@ static int g_bootstrap_time_bypass;
  * not at boot: over a 33.6k modem the bundle costs about a minute. */
 static int g_trust_state;   /* 0 not tried, 1 loaded, -1 failed this attempt */
 static int g_trust_loading;
-/* Set by fetch_wire: the last request failed before any of it reached the
- * site (connect, TLS handshake or certificate). Only then is it safe to send
- * a POST again by another route. */
-static int g_failed_before_send;
 static int g_conn_reused;
 
 /* Optional HTTP proxy. Empty host means direct access. */
@@ -1169,7 +1148,6 @@ static ps_http_result fetch_wire(const ps_url *url, const char *method,
     if(strcmp(url->scheme, "http") && strcmp(url->scheme, "https"))
         return PS_HTTP_ERR_URL;
 
-    g_failed_before_send = 1;
     conn = get_connection(url, &rc);
     if(!conn)
         return rc;
@@ -1191,7 +1169,6 @@ static ps_http_result fetch_wire(const ps_url *url, const char *method,
                                              : PS_HTTP_ERR_CONNECT;
     }
 
-    g_failed_before_send = 0;
     rd_init(&r, conn);
 
     rc = read_head(&r, &h);
@@ -1250,52 +1227,14 @@ static ps_http_result fetch_wire(const ps_url *url, const char *method,
 
 static void ensure_trust(void);
 
-/* Builds the helper's address for an https page: http://dc99.net/online/web.php?u=<url-encoded page>. */
-static int helper_url(const ps_url *url, ps_url *tun)
-{
-    static const char hexd[] = "0123456789ABCDEF";
-    char        full[PS_URL_MAX];
-    size_t      o;
-    const char *s;
-
-    memset(tun, 0, sizeof *tun);
-    strcpy(tun->scheme, "http");
-    strcpy(tun->host, DC99_TUNNEL_HOST);
-    tun->port = DC99_TUNNEL_PORT;
-    if(url->port != 443)
-        snprintf(full, sizeof full, "https://%s:%d%s", url->host, url->port, url->path);
-    else
-        snprintf(full, sizeof full, "https://%s%s", url->host, url->path);
-    o = (size_t)snprintf(tun->path, sizeof tun->path, "%s", DC99_TUNNEL_PATH);
-    for(s = full; *s && o + 4 < sizeof tun->path; s++) {
-        unsigned char c = (unsigned char)*s;
-
-        if(isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
-            tun->path[o++] = (char)c;
-        else {
-            tun->path[o++] = '%';
-            tun->path[o++] = hexd[c >> 4];
-            tun->path[o++] = hexd[c & 15];
-        }
-    }
-    if(*s)
-        return -1;   /* an address too long to pass along */
-    tun->path[o] = '\0';
-    return 0;
-}
-
-/* One request for url. https goes over the console's own TLS; only if that
- * fails and the user has turned the helper on is it retried through
- * dc99.net. Cookies, redirects and final_url always belong to url. */
+/* One request for url. https goes over the console's own TLS, with the
+ * trust store brought up to date first. */
 static ps_http_result fetch_once(const ps_url *url, const char *method,
                                  const char *content_type, const void *body,
                                  size_t body_len, ps_http_response *out,
                                  char *location, size_t location_max)
 {
     ps_http_result rc;
-    ps_url         tun;
-    char           keep_proxy[sizeof g_proxy.host];
-    int            keep_port;
     int            https = !strcmp(url->scheme, "https");
 
     if(https)
@@ -1303,29 +1242,8 @@ static ps_http_result fetch_once(const ps_url *url, const char *method,
 
     g_origin        = url;
     g_origin_secure = https;
-    out->via_helper = 0;
     rc = fetch_wire(url, method, content_type, body, body_len, out,
                     location, location_max, 1);
-
-    if(rc == PS_HTTP_ERR_TLS && https && g_https_helper && !g_trust_loading &&
-       (g_failed_before_send || !body) && helper_url(url, &tun) == 0) {
-        printf("popsurf: TLS failed (BearSSL %d), retrying through %s\n",
-               g_last_tls_error, DC99_TUNNEL_HOST);
-        /* The helper is plain HTTP and takes the request itself, so an HTTP
-         * proxy (Protoweb mode) is bypassed for it. */
-        keep_port = g_proxy.port;
-        strcpy(keep_proxy, g_proxy.host);
-        g_proxy.host[0] = '\0';
-        rc = fetch_wire(&tun, method, content_type, body, body_len, out,
-                        location, location_max, 1);
-        strcpy(g_proxy.host, keep_proxy);
-        g_proxy.port = keep_port;
-        if(rc == PS_HTTP_OK) {
-            out->via_helper = 1;
-            out->final_url  = *url;
-        }
-    }
-
     g_origin = NULL;
     return rc;
 }
@@ -1488,16 +1406,6 @@ static void ensure_trust(void)
         g_trust_state = -1;
         retry_at = time(NULL) + 60;
     }
-}
-
-void ps_http_set_https_helper(int on)
-{
-    g_https_helper = on != 0;
-}
-
-int ps_http_https_helper(void)
-{
-    return g_https_helper;
 }
 
 void ps_http_response_free(ps_http_response *r)
