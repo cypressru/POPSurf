@@ -518,13 +518,16 @@ void litehtml::css_properties::compute_background(const html_tag* el, const docu
 {
     m_bg.m_color = get_color_property(el, _background_color_, false, web_color::transparent, offset(m_bg.m_color));
 
-    const css_size auto_auto(css_length::predef_value(background_size_auto),
-                             css_length::predef_value(background_size_auto));
+    /* POPSurf: a property the page does not set stays an empty vector rather
+     * than a one-entry vector holding the default. background::get_layer reads
+     * an empty vector as exactly those defaults (0% 0%, auto, scroll, repeat,
+     * border-box, padding-box), and an empty image list is no image layer,
+     * which drew nothing anyway. That was eight heap blocks per element. */
     m_bg.m_position_x = el->get_property<length_vector>(
-        _background_position_x_, false, {css_length(0, css_units_percentage)}, offset(m_bg.m_position_x));
+        _background_position_x_, false, {}, offset(m_bg.m_position_x));
     m_bg.m_position_y = el->get_property<length_vector>(
-        _background_position_y_, false, {css_length(0, css_units_percentage)}, offset(m_bg.m_position_y));
-    m_bg.m_size = el->get_property<size_vector>(_background_size_, false, {auto_auto}, offset(m_bg.m_size));
+        _background_position_y_, false, {}, offset(m_bg.m_position_y));
+    m_bg.m_size = el->get_property<size_vector>(_background_size_, false, {}, offset(m_bg.m_size));
 
     for(auto& x : m_bg.m_position_x)
     {
@@ -540,15 +543,12 @@ void litehtml::css_properties::compute_background(const html_tag* el, const docu
         doc->cvt_units(size.height, m_font_metrics, 0_px);
     }
 
-    m_bg.m_attachment = el->get_property<int_vector>(_background_attachment_, false, {background_attachment_scroll},
-                                                     offset(m_bg.m_attachment));
-    m_bg.m_repeat =
-        el->get_property<int_vector>(_background_repeat_, false, {background_repeat_repeat}, offset(m_bg.m_repeat));
-    m_bg.m_clip = el->get_property<int_vector>(_background_clip_, false, {background_box_border}, offset(m_bg.m_clip));
-    m_bg.m_origin =
-        el->get_property<int_vector>(_background_origin_, false, {background_box_padding}, offset(m_bg.m_origin));
+    m_bg.m_attachment = el->get_property<int_vector>(_background_attachment_, false, {}, offset(m_bg.m_attachment));
+    m_bg.m_repeat     = el->get_property<int_vector>(_background_repeat_, false, {}, offset(m_bg.m_repeat));
+    m_bg.m_clip       = el->get_property<int_vector>(_background_clip_, false, {}, offset(m_bg.m_clip));
+    m_bg.m_origin     = el->get_property<int_vector>(_background_origin_, false, {}, offset(m_bg.m_origin));
 
-    m_bg.m_image   = el->get_property<std::vector<image>>(_background_image_, false, {image()}, offset(m_bg.m_image));
+    m_bg.m_image   = el->get_property<std::vector<image>>(_background_image_, false, {}, offset(m_bg.m_image));
     m_bg.m_baseurl = el->get_property<std::string>(_background_image_baseurl_, false, "", offset(m_bg.m_baseurl));
 
     for(auto& image : m_bg.m_image)

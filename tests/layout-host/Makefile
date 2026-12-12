@@ -35,7 +35,25 @@ obj/gumbo_%.o: %.c | obj
 layouttest: $(OBJS) $(COBJS)
 	$(CXX) -o $@ $^
 
+# memprobe: where a page's memory goes (memprobe.cpp). 32-bit, so pointers and
+# std::string are the size they are on the SH4.
+M32      := -m32
+LH32OBJS := $(patsubst %.cpp,obj32/%.o,$(notdir $(wildcard $(LH)/src/*.cpp))) \
+            $(patsubst %.c,obj32/gumbo_%.o,$(notdir $(CSRCS)))
+
+obj32:
+	@mkdir -p obj32
+
+obj32/%.o: %.cpp | obj32
+	$(CXX) $(M32) $(CXXFLAGS) -c $< -o $@
+
+obj32/gumbo_%.o: %.c | obj32
+	$(CC) $(M32) $(CFLAGS) -c $< -o $@
+
+memprobe: obj32/memprobe.o $(LH32OBJS)
+	$(CXX) $(M32) -o $@ $^ -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc
+
 clean:
-	-rm -rf obj layouttest
+	-rm -rf obj obj32 layouttest memprobe
 
 .PHONY: all clean
