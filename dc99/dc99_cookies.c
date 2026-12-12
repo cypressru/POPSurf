@@ -8,6 +8,7 @@
  * Saving happens on the main thread, a few seconds after the last change, never during a page load. */
 #include <kos.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -88,6 +89,32 @@ static int path_match(const char *path, const char *cp)
     return cp[n - 1] == '/' || path[n] == 0 || path[n] == '/' || path[n] == '?';
 }
 
+/* Whether d is a registry-level name that no site may set a cookie for, so
+ * that "Domain=co.uk" cannot plant one cookie on every .co.uk site. The full
+ * Public Suffix List is ~250 KB; this covers its common shapes: a bare TLD,
+ * <generic word>.<two-letter country> (co.uk, com.au, ne.jp...), and the big
+ * shared hosting domains where every subdomain is someone else. */
+static int is_public_suffix(const char *d)
+{
+    static const char *const generic[] = { "co", "com", "net", "org", "edu", "gov", "ac", "ne", "or", "go",
+                                           "ltd", "plc", "me", "nom", "sch", "mil", "gob", "gen", "biz", "info", 0 };
+    static const char *const hosted[]  = { "github.io", "gitlab.io", "blogspot.com", "appspot.com",
+                                           "herokuapp.com", "neocities.org", "netlify.app", "vercel.app",
+                                           "pages.dev", "workers.dev", "web.app", "firebaseapp.com",
+                                           "azurewebsites.net", "cloudfront.net", "s3.amazonaws.com", 0 };
+    const char *dot = strchr(d, '.'), *tld;
+    int i;
+
+    if(!dot) return strcasecmp(d, "localhost") != 0;
+    for(i = 0; hosted[i]; i++) if(!strcasecmp(d, hosted[i])) return 1;
+    if(strchr(dot + 1, '.')) return 0;               /* three or more labels: a registrable name */
+    tld = dot + 1;
+    if(strlen(tld) != 2) return 0;                   /* e.g. example.com */
+    for(i = 0; generic[i]; i++)
+        if((size_t)(dot - d) == strlen(generic[i]) && !strncasecmp(d, generic[i], (size_t)(dot - d))) return 1;
+    return 0;
+}
+
 void dc99_cookies_set(const char *host, const char *path, int secure_origin, const char *line)
 {
     ck_t c; const char *p = line, *eq, *semi; long exp = 0; int expired = 0, have_maxage = 0;
@@ -114,7 +141,7 @@ void dc99_cookies_set(const char *host, const char *path, int secure_origin, con
         v[0] = 0; if(aeq) { const char *vs = aeq + 1; while(vs < ae && *vs == ' ') vs++; snprintf(v, sizeof v, "%.*s", (int)(ae - vs < (long)sizeof v ? ae - vs : (long)sizeof v - 1), vs); }
         if(!strcasecmp(k, "domain") && v[0]) {
             const char *d = v[0] == '.' ? v + 1 : v;
-            if(!strchr(d, '.') && strcasecmp(d, "localhost")) continue;   /* never a whole top-level domain */
+            if(is_public_suffix(d)) return;   /* never a whole registry (com, co.uk, github.io): the cookie is refused, as browsers do */
             { size_t hl = strlen(host), dl = strlen(d); if(strcasecmp(host, d) && !(hl > dl && !strcasecmp(host + hl - dl, d) && host[hl - dl - 1] == '.')) return; }   /* a site can't set cookies for someone else */
             snprintf(c.dom, sizeof c.dom, "%s", d); c.host_only = 0;
         }
@@ -157,7 +184,7 @@ int dc99_cookies_header(const char *host, const char *path, int secure, char *ou
     return n;
 }
 
-int dc99_cookies_count(void) { int i, n = 0; for(i = 0; i < CK_MAX; i++) n += g_ck[i].used; return n; }
+int dc99_cookies_count(void) { int i, n = 0; mutex_lock(&g_mx); for(i = 0; i < CK_MAX; i++) n += g_ck[i].used; mutex_unlock(&g_mx); return n; }
 
 void dc99_cookies_clear(void)
 {
