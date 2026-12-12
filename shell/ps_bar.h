@@ -27,6 +27,7 @@ typedef struct {
     int can_back;
     int can_fwd;
     int loading;
+    int via_helper;   /* DC99: the page came through the dc99.net helper */
 
     /* Widget under the pointer, and the one A is currently held on. Pressed is
      * tracked so a button visibly goes down, which on a controller is the only
