@@ -17,6 +17,7 @@
 #include <dc/net/broadband_adapter.h>
 #include <dc/net/lan_adapter.h>
 #include <dc/net/w5500_adapter.h>
+#include <dc/modem/modem.h>
 extern netif_t w5500_if;
 extern int net_dhcp_request(uint32_t required_address);
 #else
@@ -41,12 +42,16 @@ extern int net_dhcp_request(uint32_t required_address);
 #define DCNET_DNS { 46, 101, 91, 123 }
 
 enum { NM_AUTO, NM_DHCP, NM_STATIC, NM_MODEM, NM_SERIAL, NM_COUNT };
+/* DC99_NET_LINK_ONLY: a program that only needs the connection (POPSurf) leaves out the DC99 app's own
+   pieces - the settings screen's names, saving settings, and the dc99.net feed client. */
+#ifndef DC99_NET_LINK_ONLY
 static const char *nm_names[NM_COUNT] = { "Auto", "Ethernet (DHCP)", "Ethernet (static IP)", "Modem (DreamPi)", "Serial (DreamPi)" };
+#endif
 typedef struct { char magic[4]; int mode; uint8_t ip[4], nm[4], gw[4], dns[4]; int baud; char phone[20]; int blind; int theme;
     char irc_nick[24], irc_pass[40]; int irc_hue, irc_sound, irc_ts, irc_sys; char irc_ignore[8][24];   /* IRC (#dc99) */
     char k_token[200], k_name[32]; char irc_host[40]; } netcfg_t;                                                      /* KosNet sign-in */
 static netcfg_t ncfg = { { 'D', 'C', '9', '9' }, NM_AUTO, { 192, 168, 0, 99 }, { 255, 255, 255, 0 }, { 192, 168, 0, 1 }, DCNET_DNS, 115200, "1111111", 0, 0, "", "", -1, 1, 0, 1 };
-static int net_up = 0, eth_tried = 0, ppp_tried = 0;
+static int net_up = 0, eth_tried = 0, ppp_up = 0, ppp_on = 0, ppp_serial = 0;
 static char net_how[64] = "", net_err[96] = "";
 
 /* ---------- flash (settings saved by Dream Passport / Broadband Passport / XDP / PlanetWeb) ---------- */
@@ -70,6 +75,8 @@ static void read_flash_net(void) {
     }
 #endif
 }
+#define NETFILE "DC99NET"
+#ifndef DC99_NET_LINK_ONLY
 static const char *flash_desc(void) {
     static char b[64];
     if(!flashnet.ok) return "No settings saved by a browser";
@@ -83,7 +90,6 @@ static const char *flash_desc(void) {
 }
 
 /* ---------- settings file on the VMU ---------- */
-#define NETFILE "DC99NET"
 static const uint8_t net_icon_pal[16][2] = { { 0, 0 } };
 static void net_icon(uint8_t *ico, uint16_t *pal) {   /* 32x32 4bpp: an orange "99" on navy */
     static const char *art[10] = {
@@ -117,6 +123,7 @@ static int net_save(void) {
     return vmu_write_chime(vmus[curvmu], NETFILE, &ncfg, sizeof ncfg, VMUFS_OVERWRITE);
 #endif
 }
+#endif
 static int net_load(void) {
     int i;
     for(i = 0; i < nvmu; i++) {
@@ -183,14 +190,27 @@ static int serial_modem_chat(void) {
     }
     strcpy(net_err, "The serial link answered but never said CONNECT."); return -1;
 }
+static const char *modem_err(int rc) {   /* ppp_modem_init's return codes, in words */
+    switch(rc) {
+        case -1: return "No modem found in the console.";
+        case -2: return "No dial tone. Is the phone cable in the DreamPi (or the wall)?";
+        case -3: return "The modem could not dial.";
+        case -4: return "No answer. Is the DreamPi switched on and ready?";
+    }
+    return "The modem did not connect.";
+}
+/* Dial-up, after WoWDC's dial_up(): a failed or dropped link is shut down so the next try dials again
+   (there used to be one attempt per power-on), a DreamPi is dialled blind if it gives no dial tone,
+   and the stack gets a few seconds on the new link before the first request. */
 static int connect_ppp(int serial) {
     int rc, rate = 0; netif_t *cur;
-    if(ppp_tried) { strcpy(net_err, "Restart the console to dial again."); return -1; }
-    ppp_tried = 1; ppp_init();
+    if(ppp_on) { ppp_shutdown(); ppp_on = 0; ppp_up = 0; }   /* a dropped or failed link: start clean */
+    if((rc = ppp_init()) < 0) { sprintf(net_err, "PPP failed to start (code %d).", rc); return -1; }
+    ppp_on = 1; ppp_serial = serial;
     if(serial) {
         net_stage = "Opening the serial port";
         dbgio_dev_select("null");   /* KOS logs to the serial port by default: those lines would land inside the PPP stream */
-        rc = ppp_scif_init(ncfg.baud); if(rc < 0) { sprintf(net_err, "Serial port failed (code %d).", rc); return -1; }
+        rc = ppp_scif_init(ncfg.baud); if(rc < 0) { sprintf(net_err, "Serial port failed (code %d).", rc); goto fail; }
         /* Match the community serial patches (eaudunord's dreamcast_serial_ppp, Adam's PlanetWeb 2.62 serial patch):
            - KOS rounds the baud divider down (115200 -> 12 = ~120,200 baud, 4% fast: the Pi's pppd sees garbage).
              Round to the nearest instead (115200 -> 13 = ~111,600, the value those patches use; 57600 -> 26).
@@ -198,23 +218,40 @@ static int connect_ppp(int serial) {
         {   volatile uint16_t *scscr2 = (volatile uint16_t *)0xffe80008, *scfcr2 = (volatile uint16_t *)0xffe80018; volatile uint8_t *scbrr2 = (volatile uint8_t *)0xffe80004;
             uint16_t scr = *scscr2; int n = (int)(50000000.0 / (32.0 * ncfg.baud) + 0.5) - 1;
             *scscr2 = scr & ~0x30; *scbrr2 = (uint8_t)n; thd_sleep(2); *scfcr2 = (*scfcr2 & ~0x06) | 0x08; *scscr2 = scr; }
-        if(serial_modem_chat() < 0) return -1;
+        if(serial_modem_chat() < 0) goto fail;
         net_stage = "Logging in over the serial cable";
     }
     else {
         const char *num = ncfg.phone[0] ? ncfg.phone : (flashnet.phone[0] ? flashnet.phone : "1111111");
-        net_stage = "Dialling the DreamPi"; rc = ppp_modem_init(num, ncfg.blind || flashnet.blind, &rate);
-        if(rc < 0) { sprintf(net_err, "The modem did not connect (code %d).", rc); return -1; }
+        int blind = ncfg.blind || flashnet.blind;
+        net_stage = "Dialling the DreamPi"; rc = ppp_modem_init(num, blind, &rate);
+        if(rc == -2 && !blind) { net_stage = "No dial tone: dialling blind"; rc = ppp_modem_init(num, 1, &rate); }   /* (a DreamPi line may have none) */
+        if(rc < 0) { snprintf(net_err, sizeof net_err, "%s", modem_err(rc)); goto fail; }
     }
     ppp_set_login(flashnet.user[0] ? flashnet.user : "dream", flashnet.pass[0] ? flashnet.pass : "dream");
     net_stage = "Logging in"; rc = ppp_connect();
-    if(rc < 0) { sprintf(net_err, "PPP login failed (code %d).", rc); return -1; }
-    net_init(0);
+    if(rc < 0) { sprintf(net_err, "PPP login failed (code %d).", rc); goto fail; }
+    /* With no adapter at boot, KOS never set up sockets and TCP; the PPP link is a device now (IPCP gave it its
+       address), so start the stack on it. A no-op when networking was already up. */
+    if(net_init(0) < 0) { strcpy(net_err, "The network stack did not start on the modem link."); goto fail; }
     LIST_FOREACH(cur, net_get_if_list(), if_list) if(!strcmp(cur->name, "ppp")) net_set_default(cur);
     if(net_default_dev && !net_default_dev->dns[0]) { static const uint8_t d[4] = DCNET_DNS; memcpy(net_default_dev->dns, d, 4); }
+    net_stage = "Connected: letting the link settle";
+    thd_sleep(3000);   /* (WoWDC and SwimGym found the first requests on a fresh PPP link get lost without this) */
     if(serial) snprintf(net_how, sizeof net_how, "Serial PPP %d bps", ncfg.baud); else snprintf(net_how, sizeof net_how, "Modem %d bps", rate);
+    ppp_up = 1;
     return 0;
+fail:
+    ppp_shutdown(); ppp_on = 0;
+    return -1;
 }
+/* 0 when the dial-up link that was up has dropped (carrier lost); 1 otherwise. */
+static int net_link_ok(void) {
+    if(!ppp_up || ppp_serial) return 1;   /* (a serial cable has no carrier to lose) */
+    return modem_is_connected() ? 1 : 0;
+}
+#else
+static int net_link_ok(void) { return 1; }
 #endif
 static int net_connect_now(void) {
     int mode = ncfg.mode, rc;
@@ -225,7 +262,7 @@ static int net_connect_now(void) {
     /* Auto: a network adapter (BBA, LAN adapter, W5500) always wins; the modem is only used when there is none.
        (It used to go straight to the modem whenever a browser had saved dial-up settings in the console - Flycast saves
        those by default, and so does any console that was once set up for a DreamPi - so a BBA was never even tried.) */
-    if(mode == NM_AUTO) mode = NM_DHCP;
+    if(mode == NM_AUTO) mode = ppp_on ? NM_MODEM : NM_DHCP;   /* (Auto that ended up dialling: dial again, the "adapter" now is the old PPP link) */
     if(mode == NM_MODEM) rc = connect_ppp(0);
     else if(mode == NM_SERIAL) rc = connect_ppp(1);
     else {
@@ -238,7 +275,8 @@ static int net_connect_now(void) {
 #endif
 }
 
-/* ---------- HTTP/1.0 GET of the feed ---------- */
+/* ---------- name lookups (and, in the DC99 app, an HTTP/1.0 GET of the feed) ---------- */
+#ifndef DC99_NET_LINK_ONLY
 static char http_err[96];
 static uint64_t net_ms(void) {
 #ifdef SIM
@@ -247,6 +285,7 @@ static uint64_t net_ms(void) {
     return timer_ms_gettime64();
 #endif
 }
+#endif
 /* Name lookups that survive a slow modem. KOS asks one DNS server 4 times, 0.5 s apart, then gives up - a DreamPi on a
    busy 33.6k line often answers later than that. So: ask again (3 rounds), then try public DNS servers, and remember every
    address that worked so a later failed lookup (or a dropped connection) can still use it. */
@@ -309,6 +348,7 @@ static int net_resolve(const char *host, struct in_addr *out, int fresh) {   /* 
     return ok;
 }
 
+#ifndef DC99_NET_LINK_ONLY
 static char *http_req2_(const char *hname, int port, const char *path, const char *query, const char *post, int plen, const char *ctype, int *outlen) {   /* GET (post == NULL) or POST; returns malloc'd body or NULL. Never hangs: 20 s limit. */
     static int stale = 0; struct sockaddr_in sa; int is_dc = !strcmp(hname, DC99_HOST) && port == DC99_PORT;
     char hdr[700], host[80]; int s, n, cap = 32768, tot = 0, hl, sent; char *buf; uint64_t deadline;
@@ -374,3 +414,4 @@ static void urlenc(const char *in, char *out, int cap) {
         if(isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out[o++] = (char)c; else if(c == ' ') out[o++] = '+'; else { out[o++] = '%'; out[o++] = hx[c >> 4]; out[o++] = hx[c & 15]; } }
     out[o] = 0;
 }
+#endif /* DC99_NET_LINK_ONLY */

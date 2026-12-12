@@ -1299,7 +1299,13 @@ static void pump_loader(void)
                 printf("popsurf: page failed (HTTP %d)\n", res.status);
                 {   /* DC99 Web: say what went wrong, in the DC99 look */
                     char why[96];
-                    if(res.https_failed)   /* the console's own TLS could not open it: say what the helper would cost */
+                    static char again[PS_URL_MAX];
+                    if(!dc99_net_link_ok()) {   /* the modem line dropped: offer to dial again, then come back here */
+                        snprintf(again, sizeof again, "%s", g_current);
+                        g_start_url = again;
+                        g_net_state = -1; g_net_shown = -2;   /* pump_net shows "Could not connect" with Try again */
+                    }
+                    else if(res.https_failed)   /* the console's own TLS could not open it: say what the helper would cost */
                         show_https_failed(g_current);
                     else {
                     if(res.err[0]) snprintf(why, sizeof why, "%s", res.err);
@@ -1746,6 +1752,16 @@ int main(int argc, char **argv)
     ps_marks_init(&g_marks);
     dc99_cookies_load();   /* DC99 Web: sign-ins kept on the VMU */
 
+#ifdef PS_ASSET_BASE_URL
+    /* DC99 edition: KOS no longer brings the network up at boot (no INIT_NET),
+     * so with no disc the boot assets could never arrive over HTTP. Connect
+     * here first, blocking; the first page then skips connecting again. */
+    if(!disc_root()) {
+        printf("popsurf: no disc, connecting for the boot assets\n");
+        g_net_state = dc99_net_connect() == 0 ? 1 : -1;
+    }
+#endif
+
     /* Whether the network came up decides which boot-asset source can work at
      * all, so it is worth one line before either is tried. */
     if(net_default_dev)
@@ -1852,7 +1868,10 @@ int main(int argc, char **argv)
     g_start_url = g_boot_url ? g_boot_url : PS_HOME_URL;
     if(dc99_handoff_start_url(g_hand_url, sizeof g_hand_url)) g_start_url = g_hand_url;
     g_menu.quit_label = dc99_handoff_has_return() ? "Back to DreamHub" : "Quit";
-    net_start();   /* the first page loads once DC99's connect finishes (pump_net) */
+    if(g_net_state > 0 && dc99_net_up())
+        g_net_shown = -2;   /* already online (boot assets came over the network): pump_net opens the first page */
+    else
+        net_start();   /* the first page loads once DC99's connect finishes (pump_net) */
 
 #ifdef PS_OSK_DEMO
     /* Raises the keyboard at boot so its look can be captured without a
@@ -2068,7 +2087,7 @@ int main(int argc, char **argv)
          * would need to change. */
         {
             int busy = media_is_playing() || g_loading_page ||
-                       g_bank_loading || ps_loader_pending(g_loader) > 0;
+                       g_bank_loading || ps_loader_busy(g_loader) > 0;
             int any  = a || b || start || up || down || left || right || mouse_act || g_kq_head != g_kq_tail ||
                        x_btn || y ||
                        ltrig > 32 || rtrig > 32 ||
@@ -2419,7 +2438,7 @@ int main(int argc, char **argv)
                  * for free. */
                 if(g_loading_page)
                     ps_cursor_set_role(&g_cursor, PS_CUR_WAIT);
-                else if(ps_loader_pending(g_loader))
+                else if(ps_loader_busy(g_loader))
                     ps_cursor_set_role(&g_cursor, PS_CUR_PROGRESS);
                 else
                     ps_cursor_set_role(&g_cursor,
@@ -2538,12 +2557,12 @@ int main(int argc, char **argv)
             g_have_pending = 0;
 
         pump_net();
-        if(dc99_cookies_pump(g_loading_page || ps_loader_pending(g_loader)) < 0) ps_menu_toast(&g_menu, "Could not save sign-ins to the VMU");
+        if(dc99_cookies_pump(g_loading_page || ps_loader_busy(g_loader)) < 0) ps_menu_toast(&g_menu, "Could not save sign-ins to the VMU");
         g_menu.protoweb = ps_http_proxy_host()[0] != 0;
         g_menu.https_helper = ps_http_https_helper();
         /* DC99 Web: VMU downloads (.VMI / .VMS / .DCI) - a page of their own, not a navigation */
         if(g_dl_state == 1) g_dl_state = 2;   /* (one frame with "Downloading..." on screen first) */
-        else if(g_dl_state == 2 && !ps_loader_pending(g_loader)) {
+        else if(g_dl_state == 2 && ps_loader_idle(g_loader)) {   /* (dc99_vmu_prepare uses ps_http itself: the worker must be out of it) */
             static char pg[4096];
             g_dl_state = 0; dc99_vmu_prepare(g_dl_url, DC99_PAGE_HEAD, pg, sizeof pg); show_html(pg, strlen(pg), NULL);
         }

@@ -574,6 +574,14 @@ void ps_loader_resume(ps_loader *l)
     mutex_lock(&l->lock); l->paused = 0; mutex_unlock(&l->lock);
 }
 
+int ps_loader_idle(ps_loader *l)
+{
+    int idle;
+    if(!l) return 1;
+    mutex_lock(&l->lock); idle = l->q_count == 0 && l->in_flight == 0; mutex_unlock(&l->lock);
+    return idle;
+}
+
 int ps_loader_in_flight(ps_loader *l)
 {
     int n;

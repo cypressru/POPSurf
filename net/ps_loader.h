@@ -68,6 +68,12 @@ int ps_loader_pending(ps_loader *l);
 void ps_loader_resume(ps_loader *l);
 int  ps_loader_busy(ps_loader *l);   /* DC99: the page has taken what was waiting; carry on downloading */
 int  ps_loader_in_flight(ps_loader *l);
+/* DC99: two questions that ps_loader_pending does not answer once the loader
+ * can pause. ps_loader_pending is "is a transfer running right now" (0 while
+ * paused, so the page can take and decode what arrived); ps_loader_busy is
+ * "is this page still loading" (counts paused work); ps_loader_idle is "is
+ * the worker out of ps_http", for code that uses ps_http itself. */
+int  ps_loader_idle(ps_loader *l);
 
 /* Abandons queued work, e.g. when navigating away mid-load. Results already
  * completed are discarded too. */
