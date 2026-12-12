@@ -25,12 +25,13 @@ extern "C" {
 
 /* Routes HTTP through a proxy. NULL or an empty host restores direct access. */
 void        ps_http_set_proxy(const char *host, int port);
+void        ps_http_set_body_limit(size_t max);   /* DC99: 0 = default */
 const char *ps_http_proxy_host(void);
 int         ps_http_proxy_port(void);
 
 #define PS_HTTP_UA_VERSION "0.1"
 #define PS_HTTP_USER_AGENT \
-    "Mozilla/4.0 (compatible; POPSurf/" PS_HTTP_UA_VERSION "; " \
+    "Mozilla/4.0 (compatible; POPSurf/" PS_HTTP_UA_VERSION "; DC99; " \
     PS_PROFILE_NAME ")"
 
 typedef enum {

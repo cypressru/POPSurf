@@ -6,11 +6,11 @@
 LH   := ../../vendor/litehtml
 TC   :=
 
-CXXFLAGS := -std=c++17 -g -O0 -Wall \
+CXXFLAGS := -std=c++17 -g -O1 -Wall \
             -I$(LH)/include -I$(LH)/include/litehtml -I$(LH)/src \
             -I$(LH)/src/gumbo/include -I$(LH)/src/gumbo/include/gumbo \
             
-CFLAGS   := -std=c23 -g -O0 \
+CFLAGS   := -std=c2x -g -O1 \
             -I$(LH)/src/gumbo/include -I$(LH)/src/gumbo/include/gumbo
 
 SRCS   := $(wildcard $(LH)/src/*.cpp) main.cpp

@@ -30,7 +30,7 @@ enum ctl_type {
     CTL_HIDDEN,
     CTL_TEXTAREA,
     CTL_SELECT,
-    CTL_FILE          /* rendered, but never functional: no filesystem to pick from */
+    CTL_FILE          /* DC99 edition: picks a save from a VMU (a list in the menu), sent as a normal file upload */
 };
 
 /* What a control needs from the browser. Keeps the controls independent of the
@@ -57,6 +57,8 @@ struct host {
      * tree it is walking. */
     virtual void navigate(const char *href) = 0;
     virtual bool is_focused(const litehtml::element *el) const = 0;
+    /* DC99 edition: a file box was pressed - let the player choose a VMU save for it */
+    virtual void pick_file(litehtml::element *el) { (void)el; }
 };
 
 /* ------------------------------------------------------------------ paint */
@@ -308,6 +310,11 @@ public:
             m_host->submit(this, true);
             return;
 
+        case CTL_FILE:   /* DC99 edition: choose a VMU save */
+            m_host->focus_control(this);
+            m_host->pick_file(this);
+            return;
+
         default:
             break;
         }
@@ -345,6 +352,12 @@ public:
     }
 
     void set_value(const std::string &v) { m_value = v; }
+    /* DC99 edition: the VMU save chosen for a file box (m_value holds its name, shown in the box) */
+    std::string m_file;
+    bool        m_dp = false;   /* type=VMFILE (Dream Passport style) rather than type=file */
+    std::string m_dphead;       /* its "filename=..&fs=.." header line */
+    void set_file(const std::string &name, const char *data, size_t len) { m_value = name; m_file.assign(data, len); }
+    const std::string &file_data() const { return m_file; }
     ctl_type type() const { return m_type; }
     bool     editable() const
     {
@@ -354,6 +367,7 @@ public:
 
     void reset_to_default()
     {
+        m_file.clear();
         m_checked = get_attr("checked") != nullptr;
 
         if(m_type == CTL_TEXTAREA) {
@@ -488,6 +502,8 @@ private:
         std::string shown = m_value;
         if(m_type == CTL_PASSWORD)
             shown.assign(m_value.size(), '*');
+        if(m_type == CTL_FILE)   /* DC99 edition */
+            shown = m_value.empty() ? std::string("[A] Choose a VMU save...") : ("VMU: " + m_value);
 
         /* Clip so long content cannot spill out of the field. */
         ps_rect cr = { (int16_t)(x + PS_STROKE), (int16_t)(y + PS_STROKE),

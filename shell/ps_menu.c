@@ -44,7 +44,9 @@ static const ps_menu_item g_root[] = {
     { "Bookmarks",  PS_MENU_NONE,    1 },
     { "Directory",  PS_MENU_DIRECTORY, 1 },
     { "Toolbar",    PS_MENU_TOOLBAR, 1 },
-    { "Quit",       PS_MENU_QUIT,    1 }
+    { "Protoweb",   PS_MENU_PROTOWEB, 1 },   /* DC99 Web */
+    { "Forget sign-ins", PS_MENU_COOKIES, 1 },
+    { "Back to DreamHub", PS_MENU_QUIT,    1 }
 };
 
 #define ROOT_COUNT     ((int)(sizeof g_root / sizeof g_root[0]))
@@ -59,6 +61,7 @@ static int page_rows(const ps_menu *m)
     switch(m->page) {
     case PS_MENU_PAGE_HISTORY:   return m->hist_count;
     case PS_MENU_PAGE_BOOKMARKS: return MARKS_CMD_ROWS + m->marks_count;
+    case PS_MENU_PAGE_VMU:       return m->vmu_count;
     default:                     return ROOT_COUNT;
     }
 }
@@ -68,6 +71,7 @@ static const char *page_title(const ps_menu *m)
     switch(m->page) {
     case PS_MENU_PAGE_HISTORY:   return "History";
     case PS_MENU_PAGE_BOOKMARKS: return "Bookmarks";
+    case PS_MENU_PAGE_VMU:       return "Send which VMU save?";
     default:                     return "POPSurf";
     }
 }
@@ -78,12 +82,15 @@ static const char *page_empty(const ps_menu *m)
     switch(m->page) {
     case PS_MENU_PAGE_HISTORY:   return "Nowhere yet";
     case PS_MENU_PAGE_BOOKMARKS: return "No bookmarks";
+    case PS_MENU_PAGE_VMU:       return "No saves on your VMUs";
     default:                     return "";
     }
 }
 
 static const char *row_label(const ps_menu *m, int i)
 {
+    if(m->page == PS_MENU_PAGE_VMU)
+        return (i >= 0 && i < m->vmu_count) ? m->vmu[i] : "";
     if(m->page == PS_MENU_PAGE_HISTORY)
         return (i >= 0 && i < m->hist_count) ? m->hist[i] : "";
 
@@ -104,6 +111,10 @@ static const char *row_label(const ps_menu *m, int i)
      * you nothing about which way pressing it goes. */
     if(g_root[i].action == PS_MENU_TOOLBAR)
         return m->bar_shown ? "Hide toolbar" : "Show toolbar";
+    if(g_root[i].action == PS_MENU_QUIT && m->quit_label)
+        return m->quit_label;
+    if(g_root[i].action == PS_MENU_PROTOWEB)
+        return m->protoweb ? "Leave Protoweb (normal web)" : "Protoweb (1990s web)";
 
     return g_root[i].label;
 }
@@ -111,6 +122,8 @@ static const char *row_label(const ps_menu *m, int i)
 /* Static permission and current state, combined. */
 static int row_enabled(const ps_menu *m, int i)
 {
+    if(m->page == PS_MENU_PAGE_VMU)
+        return i >= 0 && i < m->vmu_count;
     if(m->page == PS_MENU_PAGE_HISTORY)
         return i >= 0 && i < m->hist_count;
 
@@ -135,6 +148,11 @@ static int row_enabled(const ps_menu *m, int i)
  * is navigation inside the menu, not something the browser has to do. */
 static ps_menu_action row_activate(ps_menu *m, int i)
 {
+    if(m->page == PS_MENU_PAGE_VMU) {
+        m->picked = i;
+        m->open   = 0;
+        return PS_MENU_GO_VMUFILE;
+    }
     if(m->page == PS_MENU_PAGE_HISTORY) {
         m->picked = i;
         m->open   = 0;
@@ -189,6 +207,13 @@ void ps_menu_open(ps_menu *m)
     m->top[PS_MENU_PAGE_ROOT] = 0;
     if(!row_enabled(m, 0))
         move_sel(m, +1);
+}
+
+void ps_menu_open_vmu(ps_menu *m, const char *const *labels, int count)
+{
+    m->vmu = labels; m->vmu_count = count;
+    m->open = 1; m->page = PS_MENU_PAGE_VMU;
+    m->sel[PS_MENU_PAGE_VMU] = 0; m->top[PS_MENU_PAGE_VMU] = 0;
 }
 
 void ps_menu_close(ps_menu *m)
@@ -315,7 +340,9 @@ ps_menu_action ps_menu_input(ps_menu *m, int dpad_up, int dpad_down,
     if(b_pressed) {
         /* Out of a list page, then out of the menu. B meaning "close" from
          * inside History would make stepping in feel like a trap. */
-        if(m->page != PS_MENU_PAGE_ROOT)
+        if(m->page == PS_MENU_PAGE_VMU)   /* (opened from a page, not the menu: B just closes it) */
+            m->open = 0;
+        else if(m->page != PS_MENU_PAGE_ROOT)
             m->page = PS_MENU_PAGE_ROOT;
         else
             m->open = 0;

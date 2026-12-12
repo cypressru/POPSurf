@@ -18,7 +18,7 @@ LH_INC := -I$(LITEHTML)/include -I$(LITEHTML)/include/litehtml -I$(LITEHTML)/src
 # every -D silently missed the one C++ translation unit in the project, and a
 # diagnostic added to ps_document.cpp compiled away to nothing while appearing
 # to be enabled.
-PS_DEFS     :=
+PS_DEFS     := $(DC99_DEFS)
 PS_CFLAGS   := -fno-lto $(PS_INC)
 
 # Hardware testing over dc-load has no disc in the drive, and dcload's /pc
@@ -110,7 +110,7 @@ PS_CXXFLAGS := -fno-lto -std=c++17 -fno-rtti -fno-exceptions \
                $(PS_DEFS)
 
 # litehtml, built once into its own archive.
-LH_CXXFLAGS := -fno-lto -std=c++17 -fno-rtti -fno-exceptions \
+LH_CXXFLAGS := -DNDEBUG -fno-lto -std=c++17 -fno-rtti -fno-exceptions \
                -include vendor/ps_litehtml_compat.h $(LH_INC)
 LH_CFLAGS   := -fno-lto -std=c99 -Wno-unused-variable \
                -Wno-unused-but-set-variable -Wno-char-subscripts \
@@ -128,14 +128,14 @@ LH_LIB   := $(BUILD)/liblitehtml.a
 # the span renderer and the triangle backend that rasterises against it - stayed
 # behind, because they exist to check this code rather than to run on a console.
 # What draws on hardware is gfx/pvr/ps_swf_pvr.c.
-PS_CSRCS   := $(wildcard core/*.c) $(wildcard net/*.c) $(wildcard gfx/pvr/*.c) \
+PS_CSRCS   := dc99/dc99_net.c dc99/dc99_cookies.c dc99/dc99_handoff.c dc99/dc99_vmu.c dc99/dc99_upload.c $(wildcard core/*.c) $(wildcard net/*.c) $(wildcard gfx/pvr/*.c) \
               $(wildcard audio/aica/*.c) $(wildcard java/*.c) \
               $(wildcard swf/*.c) $(wildcard shell/*.c)
 PS_CXXSRCS := $(wildcard core/*.cpp) $(wildcard shell/*.cpp)
 PS_OBJS    := $(patsubst %.c,$(BUILD)/%.o,$(PS_CSRCS)) \
               $(patsubst %.cpp,$(BUILD)/%.o,$(PS_CXXSRCS))
 
-LIBS := -lm
+LIBS := -lppp -lm
 
 # Assets live on the disc, not in a romdisk. A romdisk is decompressed into
 # RAM at boot and stays there for the life of the process, so every byte of it

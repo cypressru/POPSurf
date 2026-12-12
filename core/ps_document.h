@@ -207,9 +207,11 @@ const char *ps_document_cursor_css(const ps_document *doc);
  * non-zero when the focus is a field the on-screen keyboard should edit;
  * ps_document_focused_value gives its current contents and label. */
 int         ps_document_focused_editable(const ps_document *doc);
+unsigned    ps_document_focus_serial(const ps_document *doc);   /* DC99: bumps on every click on a form control */
 const char *ps_document_focused_value(const ps_document *doc);
 const char *ps_document_focused_label(const ps_document *doc);
 void        ps_document_set_focused_value(ps_document *doc, const char *text);
+int         ps_document_set_focused_file(ps_document *doc, const char *name, const char *data, size_t len, const char *dphead);   /* DC99 edition */
 
 /* Viewport rect of the element currently under the cursor. Returns non-zero
  * when out was filled. Used to ring the hover target. */
