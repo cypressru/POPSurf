@@ -29,13 +29,6 @@ extern "C" {
  * replaces it for the rest of the session. */
 #define PS_HTTP_CA_BUNDLE_URL "https://curl.se/ca/cacert.pem"
 
-/* DC99 edition: when on, an https page the console's own TLS cannot open is
- * fetched through the dc99.net helper instead. That leg is plain HTTP: the
- * page, its cookies and form data are readable on the way and by the helper.
- * Off by default; the shell asks before turning it on. */
-void        ps_http_set_https_helper(int on);
-int         ps_http_https_helper(void);
-
 /* Routes HTTP through a proxy. NULL or an empty host restores direct access. */
 void        ps_http_set_proxy(const char *host, int port);
 void        ps_http_set_body_limit(size_t max);   /* DC99: 0 = default */
@@ -66,7 +59,6 @@ typedef struct {
     size_t body_len;
     size_t total_len;   /* full resource size from Content-Range; 0 if absent */
     time_t server_time; /* HTTP Date, or 0 if absent/invalid */
-    int    via_helper;  /* DC99: fetched through the dc99.net helper, not end-to-end TLS */
     char   content_type[128];
     ps_url final_url;   /* after redirects; the document's base */
 } ps_http_response;
