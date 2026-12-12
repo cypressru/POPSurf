@@ -167,14 +167,21 @@ static int upload_frame(ps_image_cache *c, ps_image_frame *out,
             if(sy1 <= sy0) sy1 = sy0 + 1;
             for(x = 0; x < tw; x++) {
                 int      sx0 = (int)((long)x * w / tw), sx1 = (int)((long)(x + 1) * w / tw), sx, sy;
-                unsigned r = 0, g = 0, b = 0, a = 0, n;
+                /* colour is weighted by alpha, so the invisible (usually black) colour of transparent
+                   pixels doesn't darken the edge of a shrunk logo or icon */
+                unsigned long long r = 0, g = 0, b = 0, a = 0;
+                unsigned           n;
                 if(sx1 <= sx0) sx1 = sx0 + 1;
                 for(sy = sy0; sy < sy1; sy++) {
                     const unsigned char *src = rgba + ((size_t)sy * w + sx0) * 4;
-                    for(sx = sx0; sx < sx1; sx++, src += 4) { r += src[0]; g += src[1]; b += src[2]; a += src[3]; }
+                    for(sx = sx0; sx < sx1; sx++, src += 4) {
+                        unsigned sa = src[3];
+                        r += src[0] * sa; g += src[1] * sa; b += src[2] * sa; a += sa;
+                    }
                 }
                 n = (unsigned)((sy1 - sy0) * (sx1 - sx0));
-                r /= n; g /= n; b /= n; a /= n;
+                if(a) { r /= a; g /= a; b /= a; }
+                a /= n;
                 dst[x] = (uint16_t)(((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
             }
         }
