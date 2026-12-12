@@ -23,6 +23,8 @@ dist/reference/
 # Host test binaries (no extension, so the *.elf rule misses them).
 tests/layout-host/layouttest
 tests/layout-host/obj/
+tests/layout-host/obj32/
+tests/layout-host/memprobe
 tests/swf-host/swfdump
 tests/file-host/filetest
 tests/file-host/fixture/

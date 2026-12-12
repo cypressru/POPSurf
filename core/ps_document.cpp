@@ -1764,8 +1764,10 @@ void ps_document_destroy(ps_document *doc)
 
 /* --- running out of memory -------------------------------------------- */
 
-/* A page's document costs far more heap than its HTML: on the console the
- * Wikipedia front page (122 KB) took 6.8 MB, and an article is denser still.
+/* A page's document costs far more heap than its HTML: litehtml makes an
+ * element of every word and space. On the console the Wikipedia front page
+ * (122 KB) takes 4.6 MB, and an article is denser still (tests/layout-host/
+ * memprobe measures any page).
  * Without a guard, a big page ends in std::bad_alloc and the console aborts.
  * So a page is first cut to what the free heap should hold, and if building it
  * runs out anyway, everything it allocated is given back and it is built

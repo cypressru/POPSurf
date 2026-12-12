@@ -31,7 +31,13 @@ namespace litehtml
         std::weak_ptr<element>                m_parent;
         std::weak_ptr<document>               m_doc;
         elements_list                         m_children;
-        css_properties                        m_css;
+        /* POPSurf: a pointer, so text nodes can share one style. Every word and
+         * space is an element, and each used to carry its own 824-byte copy of
+         * the same few values from its parent: on a Wikipedia article that was
+         * 37,000 copies, ~30 MB. Tags own theirs; text children share the one
+         * their parent caches in m_text_css. */
+        std::shared_ptr<css_properties>       m_css;
+        std::shared_ptr<css_properties>       m_text_css;
         std::list<std::weak_ptr<render_item>> m_renders;
         used_selector::vector                 m_used_styles;
 
@@ -43,6 +49,10 @@ namespace litehtml
 
       public:
         explicit element(const std::shared_ptr<document>& doc);
+        element(const std::shared_ptr<document>& doc, std::shared_ptr<css_properties> css);
+
+        /* POPSurf: the style this element's text children share (see m_css). */
+        std::shared_ptr<css_properties>& text_css_cache() { return m_text_css; }
         virtual ~element() = default;
 
         const css_properties& css() const;
@@ -212,12 +222,12 @@ namespace litehtml
 
     inline const css_properties& element::css() const
     {
-        return m_css;
+        return *m_css;
     }
 
     inline css_properties& element::css_w()
     {
-        return m_css;
+        return *m_css;
     }
 
     inline bool element::is_block_box() const

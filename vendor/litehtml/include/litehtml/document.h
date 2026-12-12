@@ -14,6 +14,8 @@ using GumboOutput = struct GumboInternalOutput;
 
 namespace litehtml
 {
+    class css_properties;
+
     struct css_text
     {
         using vector = std::vector<css_text>;
@@ -52,6 +54,11 @@ namespace litehtml
         using ptr      = std::shared_ptr<document>;
         using weak_ptr = std::weak_ptr<document>;
 
+        std::map<uint_ptr, std::vector<std::shared_ptr<css_properties>>>& text_css_pool()
+        {
+            return m_text_css_pool;
+        }
+
       private:
         std::shared_ptr<element>                m_root;
         std::shared_ptr<render_item>            m_root_render;
@@ -64,6 +71,8 @@ namespace litehtml
         litehtml::css                           m_user_css;
         litehtml::size                          m_size;
         position::vector                        m_fixed_boxes;
+        /* POPSurf: text styles shared across the whole document, by font (el_text::compute_styles). */
+        std::map<uint_ptr, std::vector<std::shared_ptr<css_properties>>> m_text_css_pool;
         std::shared_ptr<element>                m_over_element;
         std::shared_ptr<element>                m_active_element;
         std::list<std::shared_ptr<render_item>> m_tabular_elements;
