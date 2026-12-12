@@ -1,5 +1,5 @@
---- dc99web_bak/net_tcp_orig.c	2026-12-03 00:45:40.786535475 -0400
-+++ kosbuild/KallistiOS/kernel/net/net_tcp.c	2026-12-03 00:45:40.806279388 -0400
+--- a/kernel/net/net_tcp.c
++++ b/kernel/net/net_tcp.c
 @@ -2672,6 +2672,22 @@
  
  /* This implements the processing described for the synchronized states, as

@@ -9,7 +9,7 @@ the kernel and libppp:
     git apply /path/to/POPSurf/dc99/kos-patches/01-kos-net-modem-fixes.patch
     git apply /path/to/POPSurf/dc99/kos-patches/02-modem-rxbuf.patch
     git apply /path/to/POPSurf/dc99/kos-patches/03-ppp-yield.patch
-    (cd kernel/net && patch net_tcp.c < /path/to/POPSurf/dc99/kos-patches/04-net_tcp_time_wait.patch)
+    git apply /path/to/POPSurf/dc99/kos-patches/04-net_tcp_time_wait.patch
     make -C $KOS_BASE && make -C $KOS_BASE/addons/libppp
 
 Patches 01 to 03 come from WoWDC (`third_party/kos`). The TCP timer and modem

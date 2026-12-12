@@ -695,6 +695,17 @@ static int open_socket(const char *host, int port, ps_http_result *err)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     }
+
+    /* KOS gives every TCP socket a 64 KB send buffer, held until the socket is
+     * deleted (30 s after a close we start, unless KOS carries the TIME-WAIT
+     * patch in dc99/kos-patches). A browser sends a request line and the odd
+     * form, so 16 KB is plenty: a whole TLS record still fits, and it is still
+     * several round trips of upload on the BBA. Set after connect, because KOS
+     * allocates the buffers in connect(). */
+    {
+        uint32_t sndbuf = 16 * 1024;
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
+    }
     return fd;
 }
 
