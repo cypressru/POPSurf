@@ -55,12 +55,46 @@ static GumboInsertionMode get_current_template_insertion_mode(
 static bool handle_in_template(GumboParser*, GumboToken*);
 static void destroy_node(GumboParser*, GumboNode*);
 
-static void* malloc_wrapper(void* unused, size_t size) { return malloc(size); }
+/* POPSurf: every block gumbo holds is on one list, so a parse abandoned part way
+ * (the out-of-memory hook below throws, in POPSurf) can still be given back whole
+ * with gumbo_free_all(). Without it the half-built tree is unreachable and leaks.
+ * Single-threaded: only the browser's main thread parses HTML. The header is two
+ * pointers, which keeps malloc's alignment on both the SH4 and 64-bit hosts. */
+typedef struct gumbo_block { struct gumbo_block *prev, *next; } gumbo_block;
+static gumbo_block g_blocks = { &g_blocks, &g_blocks };
 
-static void free_wrapper(void* unused, void* ptr) { free(ptr); }
+void (*gumbo_oom_hook)(void);
 
+static void* malloc_wrapper(void* unused, size_t size) {
+  gumbo_block* b = (gumbo_block*)malloc(sizeof *b + size);
+  if (!b) {
+    if (gumbo_oom_hook) gumbo_oom_hook();   /* (does not return in POPSurf) */
+    abort();
+  }
+  b->prev = &g_blocks;
+  b->next = g_blocks.next;
+  g_blocks.next->prev = b;
+  g_blocks.next = b;
+  return b + 1;
+}
+
+static void free_wrapper(void* unused, void* ptr) {
+  gumbo_block* b;
+  if (!ptr) return;
+  b = (gumbo_block*)ptr - 1;
+  b->prev->next = b->next;
+  b->next->prev = b->prev;
+  free(b);
+}
+
+void gumbo_free_all(void) {
+  while (g_blocks.next != &g_blocks) free_wrapper(NULL, g_blocks.next + 1);
+}
+
+/* POPSurf: max_errors 0 - nothing reads the parse error list, and a real page can
+ * put thousands of entries on it. */
 const GumboOptions kGumboDefaultOptions = {&malloc_wrapper, &free_wrapper, NULL,
-    8, false, -1, GUMBO_TAG_LAST, GUMBO_NAMESPACE_HTML};
+    8, false, 0, GUMBO_TAG_LAST, GUMBO_NAMESPACE_HTML};
 
 static const GumboStringPiece kDoctypeHtml = GUMBO_STRING("html");
 static const GumboStringPiece kPublicIdHtml4_0 =

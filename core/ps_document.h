@@ -64,6 +64,10 @@ void         ps_document_destroy(ps_document *doc);
  * retained. */
 int ps_document_load_memory(ps_document *doc, const char *html, size_t len);
 
+/* 1 when the page on show was cut short (or replaced by the "too big" page)
+ * because the whole of it would not fit in memory. */
+int ps_document_truncated(const ps_document *doc);
+
 /* Re-lay out at a new width, e.g. after a display mode change. */
 void ps_document_render(ps_document *doc, int width);
 

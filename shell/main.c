@@ -65,7 +65,7 @@ static int page_h(void);
  * and hardware-test builds can override this with make HOME_URL=... without
  * changing source. */
 #ifndef PS_HOME_URL
-#define PS_HOME_URL "http://dc99.net/dc/index2.html"
+#define PS_HOME_URL "http://dc99.net/dc/"
 #endif
 
 #define PS_HISTORY_MAX PS_CFG_HISTORY
@@ -1267,6 +1267,8 @@ static void pump_loader(void)
             if(res.ok) {
                 show_html(res.data, res.len, res.final_url);
                 g_bar.via_helper = res.via_helper;
+                if(ps_document_truncated(g_doc))
+                    ps_menu_toast(&g_menu, "Page cut short to fit in memory");
                 history_push(g_current);
                 {
                     /* Heap high-water per page. There is no slab allocator
