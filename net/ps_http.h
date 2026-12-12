@@ -1,9 +1,10 @@
-/* Bounded HTTP/1.1 client. HTTPS is not implemented. */
+/* Bounded HTTP/1.1 client with BearSSL-backed HTTPS. */
 #ifndef PS_HTTP_H
 #define PS_HTTP_H
 
 #include "ps_url.h"
 #include "../core/ps_config.h"
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +23,18 @@ extern "C" {
 #define PS_HTTP_MAX_HEADERS  (16 * 1024)
 #define PS_HTTP_MAX_REDIRECT 8
 #define PS_HTTP_TIMEOUT_SEC  20
+
+/* Current Mozilla CA extract. A single built-in root authenticates its
+ * download, made the first time an https page is opened; successful parsing
+ * replaces it for the rest of the session. */
+#define PS_HTTP_CA_BUNDLE_URL "https://curl.se/ca/cacert.pem"
+
+/* DC99 edition: when on, an https page the console's own TLS cannot open is
+ * fetched through the dc99.net helper instead. That leg is plain HTTP: the
+ * page, its cookies and form data are readable on the way and by the helper.
+ * Off by default; the shell asks before turning it on. */
+void        ps_http_set_https_helper(int on);
+int         ps_http_https_helper(void);
 
 /* Routes HTTP through a proxy. NULL or an empty host restores direct access. */
 void        ps_http_set_proxy(const char *host, int port);
@@ -44,7 +57,7 @@ typedef enum {
     PS_HTTP_ERR_TOO_LARGE,
     PS_HTTP_ERR_MEMORY,
     PS_HTTP_ERR_REDIRECT,  /* loop, or past the cap */
-    PS_HTTP_ERR_TLS        /* https requested before TLS exists */
+    PS_HTTP_ERR_TLS        /* handshake, certificate, or encrypted I/O error */
 } ps_http_result;
 
 typedef struct {
@@ -52,6 +65,8 @@ typedef struct {
     char  *body;        /* NUL-terminated for the parser's convenience */
     size_t body_len;
     size_t total_len;   /* full resource size from Content-Range; 0 if absent */
+    time_t server_time; /* HTTP Date, or 0 if absent/invalid */
+    int    via_helper;  /* DC99: fetched through the dc99.net helper, not end-to-end TLS */
     char   content_type[128];
     ps_url final_url;   /* after redirects; the document's base */
 } ps_http_response;
@@ -88,6 +103,11 @@ ps_http_result ps_http_post(const ps_url *url, const char *content_type,
 /* Progress of the body currently being received, for a progress indicator.
  * total is 0 when the length is not known in advance. */
 void ps_http_progress(size_t *got, size_t *total);
+
+/* Downloads and activates the runtime CA bundle. Returns the number of roots
+ * activated, or zero while retaining the built-in bootstrap root. Called on
+ * demand by the first https request; exposed for tests and tools. */
+size_t ps_http_update_trust(const char *url);
 
 void ps_http_response_free(ps_http_response *r);
 

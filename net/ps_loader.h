@@ -38,6 +38,8 @@ typedef struct {
     int    ok;         /* non-zero when data is valid */
     int    status;     /* HTTP status, when there was one */
     char   err[64];    /* DC99 Web: why it failed, in words */
+    int    https_failed; /* DC99: the console's TLS could not open it */
+    int    via_helper;   /* DC99: arrived through the dc99.net https helper */
     char  *data;       /* caller takes ownership and frees */
     size_t len;
 } ps_job_result;

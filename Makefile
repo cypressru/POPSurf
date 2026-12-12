@@ -9,7 +9,9 @@ TARGET     := popsurf.elf
 BUILD      := build
 LITEHTML   := vendor/litehtml
 
-PS_INC := -Icore -Igfx -Inet -Ijava -Iswf
+BEARSSL   ?= $(KOS_PORTS)/libbearssl/inst
+
+PS_INC := -Icore -Igfx -Inet -Ijava -Iswf -I$(BEARSSL)/include
 LH_INC := -I$(LITEHTML)/include -I$(LITEHTML)/include/litehtml -I$(LITEHTML)/src \
           -I$(LITEHTML)/src/gumbo/include -I$(LITEHTML)/src/gumbo/include/gumbo
 
@@ -135,7 +137,7 @@ PS_CXXSRCS := $(wildcard core/*.cpp) $(wildcard shell/*.cpp)
 PS_OBJS    := $(patsubst %.c,$(BUILD)/%.o,$(PS_CSRCS)) \
               $(patsubst %.cpp,$(BUILD)/%.o,$(PS_CXXSRCS))
 
-LIBS := -lppp -lm
+LIBS := -L$(BEARSSL)/lib -lbearssl -lppp -lm
 
 # Assets live on the disc, not in a romdisk. A romdisk is decompressed into
 # RAM at boot and stays there for the life of the process, so every byte of it

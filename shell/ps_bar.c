@@ -109,6 +109,7 @@ void ps_bar_set_visible(ps_bar *b, int on)
 void ps_bar_set_url(ps_bar *b, const char *url)
 {
     snprintf(b->url, sizeof b->url, "%s", url ? url : "");
+    b->via_helper = 0;   /* until the page arrives and says how */
 }
 
 void ps_bar_set_nav(ps_bar *b, int can_back, int can_fwd)
@@ -282,7 +283,9 @@ static void draw_address(ps_paint *p, const ps_bar *b, ps_text_cache *text)
         else strcpy(chip, "Loading");
     }
     else if(ps_http_proxy_host()[0]) strcpy(chip, "PROTOWEB");
-    else if(!strncmp(b->url, "https://", 8)) strcpy(chip, "HTTPS");
+    /* Through the helper the page crossed the network unencrypted: it must
+       not wear the HTTPS label. */
+    else if(!strncmp(b->url, "https://", 8)) strcpy(chip, b->via_helper ? "VIA DC99" : "HTTPS");
     if(chip[0]) {
         int cw = ps_skin_text_w(text, BAR_FONT, chip) + 12, cx = r.x1 - 4 - cw;
         ps_color cb = b->loading ? mixc(PS_C_WELL_LO, PS_C_ACCENT, 90) : PS_C_PANEL_EDGE;

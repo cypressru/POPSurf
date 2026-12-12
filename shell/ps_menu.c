@@ -46,6 +46,7 @@ static const ps_menu_item g_root[] = {
     { "Toolbar",    PS_MENU_TOOLBAR, 1 },
     { "Protoweb",   PS_MENU_PROTOWEB, 1 },   /* DC99 Web */
     { "Forget sign-ins", PS_MENU_COOKIES, 1 },
+    { "HTTPS helper", PS_MENU_HTTPS_HELPER, 1 },
     { "Back to DreamHub", PS_MENU_QUIT,    1 }
 };
 
@@ -113,6 +114,8 @@ static const char *row_label(const ps_menu *m, int i)
         return m->bar_shown ? "Hide toolbar" : "Show toolbar";
     if(g_root[i].action == PS_MENU_QUIT && m->quit_label)
         return m->quit_label;
+    if(g_root[i].action == PS_MENU_HTTPS_HELPER)
+        return m->https_helper ? "HTTPS helper: on (turn off)" : "HTTPS helper: off";
     if(g_root[i].action == PS_MENU_PROTOWEB)
         return m->protoweb ? "Leave Protoweb (normal web)" : "Protoweb (1990s web)";
 

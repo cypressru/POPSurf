@@ -402,7 +402,7 @@ static void kbd_event(maple_device_t *dev, kbd_key_t key, key_state_t state,
 static volatile int g_net_state = 0;   /* 0 connecting, 1 online, -1 failed */
 static int  g_net_shown = -2;
 static char g_net_stage_seen[96];
-static char g_net_page[2048];
+static char g_net_page[6144];
 static const char *g_start_url;
 static void *net_thread(void *arg) { (void)arg; g_net_state = dc99_net_connect() == 0 ? 1 : -1; return NULL; }
 static void net_start(void) { g_net_state = 0; g_net_shown = -2; g_net_stage_seen[0] = 1; thd_create(1, net_thread, NULL); }
@@ -436,6 +436,67 @@ static void pump_net(void)
              "<p><a class='btn' href='dc99:retry'>Try again</a></p></div></body></html>",
              DC99_PAGE_HEAD, dc99_net_error()[0] ? dc99_net_error() : "No network adapter answered.");
     show_html(g_net_page, strlen(g_net_page), NULL);
+}
+
+/* DC99 Web: the https helper is a trade the user makes knowingly. Both pages
+ * say what it costs before it can be turned on. url (may be NULL) is the page
+ * to retry once it is. */
+static char g_helper_page[6144];
+/* A page on the web can link to dc99: commands as easily as these pages can,
+ * so the link that turns the helper on carries a number only this page knows. */
+static unsigned g_helper_nonce;
+/* Escapes s for an HTML attribute or text in the shell's own pages; a URL
+ * with a quote in it must not be able to add markup to them. */
+static void html_esc(char *out, size_t max, const char *s)
+{
+    size_t o = 0;
+
+    for(; s && *s && o + 7 < max; s++) {
+        const char *e = NULL;
+
+        switch(*s) {
+        case '&': e = "&amp;"; break;
+        case '<': e = "&lt;"; break;
+        case '>': e = "&gt;"; break;
+        case '"': e = "&quot;"; break;
+        case '\'': e = "&#39;"; break;
+        }
+        if(e) { strcpy(out + o, e); o += strlen(e); }
+        else out[o++] = *s;
+    }
+    out[o] = '\0';
+}
+static void helper_page(const char *title, const char *lead, const char *url)
+{
+    char href[PS_URL_MAX * 2 + 40], raw[PS_URL_MAX + 40];
+
+    g_helper_nonce = ((unsigned)rand() << 8 ^ (unsigned)timer_ms_gettime64()) | 1u;
+    snprintf(raw, sizeof raw, "dc99:helper-on:%08x:%s", g_helper_nonce, url ? url : "");
+    html_esc(href, sizeof href, raw);
+    snprintf(g_helper_page, sizeof g_helper_page,
+             "%s<div class='card'><h1>%s</h1><p>%s</p>"
+             "<p>The <b>dc99.net HTTPS helper</b> can fetch the page for you. The Dreamcast then talks to dc99.net "
+             "in <b>plain, unencrypted HTTP</b>: the page, your cookies for that site and anything you type into "
+             "its forms (passwords too) can be read on the way and are handled by the dc99.net server.</p>"
+             "<p>Use it for reading, not for accounts you care about. It stays on until you turn it off in the "
+             "menu or restart the browser.</p>"
+             "<p><a class='btn' href='%s'>Use the helper</a> &nbsp; <a href='" PS_HOME_URL "'>Start page</a></p>"
+             "</div></body></html>",
+             DC99_PAGE_HEAD, title, lead, href);
+    show_html(g_helper_page, strlen(g_helper_page), NULL);
+}
+static void show_https_failed(const char *url)
+{
+    helper_page("Could not open this secure page",
+                "The Dreamcast's own HTTPS (TLS 1.2) could not connect to this site: it may only offer TLS 1.3, "
+                "or its certificate could not be checked. If the console's date is wrong, set it in the BIOS.",
+                url);
+}
+static void show_https_helper_warning(const char *url)
+{
+    helper_page("Turn on the HTTPS helper?",
+                "Secure (https) pages normally open with the Dreamcast's own encryption, end to end. "
+                "Some sites do not work with it.", url);
 }
 
 static const char *g_offline_html =
@@ -1205,6 +1266,7 @@ static void pump_loader(void)
         if(res.kind == PS_JOB_PAGE) {
             if(res.ok) {
                 show_html(res.data, res.len, res.final_url);
+                g_bar.via_helper = res.via_helper;
                 history_push(g_current);
                 {
                     /* Heap high-water per page. There is no slab allocator
@@ -1237,13 +1299,21 @@ static void pump_loader(void)
                 printf("popsurf: page failed (HTTP %d)\n", res.status);
                 {   /* DC99 Web: say what went wrong, in the DC99 look */
                     char why[96];
+                    if(res.https_failed)   /* the console's own TLS could not open it: say what the helper would cost */
+                        show_https_failed(g_current);
+                    else {
                     if(res.err[0]) snprintf(why, sizeof why, "%s", res.err);
                     else if(res.status) snprintf(why, sizeof why, "The site answered with error %d.", res.status);
                     else strcpy(why, "The page could not be loaded.");
+                    {
+                    char cur[PS_URL_MAX * 2];
+                    html_esc(cur, sizeof cur, g_current);
                     snprintf(g_net_page, sizeof g_net_page, "%s<div class='card'><h1>Could not open this page</h1><p>%s</p><p style='color:#626a76'>%s</p>"
                              "<p><a class='btn' href='%s'>Try again</a> &nbsp; <a href='" PS_HOME_URL "'>Start page</a></p></div></body></html>",
-                             DC99_PAGE_HEAD, why, g_current, g_current);
+                             DC99_PAGE_HEAD, why, cur, cur);
+                    }
                     show_html(g_net_page, strlen(g_net_page), NULL);
+                    }
                 }
                 ps_menu_toast(&g_menu, "Could not load page");
 
@@ -2218,6 +2288,14 @@ int main(int argc, char **argv)
             case PS_MENU_PROTOWEB:
                 strcpy(g_pending, g_menu.protoweb ? "dc99:normal" : "dc99:protoweb"); g_have_pending = 1;
                 break;
+            case PS_MENU_HTTPS_HELPER:
+                if(ps_http_https_helper()) {
+                    ps_http_set_https_helper(0);
+                    ps_menu_toast(&g_menu, "HTTPS helper off: https pages use the console's own TLS only");
+                }
+                else
+                    show_https_helper_warning(NULL);
+                break;
             case PS_MENU_COOKIES:
                 dc99_cookies_clear(); ps_menu_toast(&g_menu, "Signed out everywhere (cookies cleared)");
                 break;
@@ -2462,6 +2540,7 @@ int main(int argc, char **argv)
         pump_net();
         if(dc99_cookies_pump(g_loading_page || ps_loader_pending(g_loader)) < 0) ps_menu_toast(&g_menu, "Could not save sign-ins to the VMU");
         g_menu.protoweb = ps_http_proxy_host()[0] != 0;
+        g_menu.https_helper = ps_http_https_helper();
         /* DC99 Web: VMU downloads (.VMI / .VMS / .DCI) - a page of their own, not a navigation */
         if(g_dl_state == 1) g_dl_state = 2;   /* (one frame with "Downloading..." on screen first) */
         else if(g_dl_state == 2 && !ps_loader_pending(g_loader)) {
@@ -2485,6 +2564,23 @@ int main(int argc, char **argv)
                 ps_http_disconnect(); ps_http_set_proxy("wayback.protoweb.org", 7851);
                 ps_menu_toast(&g_menu, "Protoweb mode: on (START > menu > Normal web to leave)");
                 g_have_pending = 0; begin_load("http://welcome.inode.com/");
+            }
+            else if(!strncmp(g_pending, "dc99:helper-on:", 15)) {   /* "dc99:helper-on:<nonce>:<url to retry>", from the warning page only */
+                unsigned    nonce = (unsigned)strtoul(g_pending + 15, NULL, 16);
+                const char *again = strchr(g_pending + 15, ':');
+                char        url[PS_URL_MAX];
+
+                g_have_pending = 0;
+                if(!g_helper_nonce || nonce != g_helper_nonce)
+                    printf("popsurf: refused a dc99:helper-on link that did not come from the warning page\n");
+                else {
+                    g_helper_nonce = 0;
+                    again = again ? again + 1 : NULL;
+                    ps_http_set_https_helper(1);
+                    ps_menu_toast(&g_menu, "HTTPS helper on until you turn it off or restart");
+                    snprintf(url, sizeof url, "%s", again && *again ? again : (g_current[0] ? g_current : PS_HOME_URL));
+                    begin_load(url);
+                }
             }
             else if(!strcmp(g_pending, "dc99:normal")) {
                 ps_http_disconnect(); ps_http_set_proxy(NULL, 0);

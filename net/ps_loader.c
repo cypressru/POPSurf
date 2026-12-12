@@ -372,6 +372,7 @@ static void *loader_main(void *param)
                 res.status = resp.status;
                 if((resp.status == 200 || (resp.status >= 400 && job.kind == PS_JOB_PAGE)) && resp.body) {   /* DC99 Web: a site's own error page is still a page */
                     res.ok   = 1;
+                    res.via_helper = resp.via_helper;
                     res.data = resp.body;
                     res.len  = resp.body_len;
                     ps_url_format(&resp.final_url, res.final_url,
@@ -383,6 +384,7 @@ static void *loader_main(void *param)
             else {
                 printf("popsurf: %s: %s\n", job.url, ps_http_strerror(rc));
                 snprintf(res.err, sizeof res.err, "%s", ps_http_strerror(rc));
+                res.https_failed = rc == PS_HTTP_ERR_TLS;
             }
         }
 
