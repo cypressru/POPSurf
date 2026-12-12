@@ -14,20 +14,28 @@ are no packaged releases yet.
 ## Features
 
 - GIF, JPEG, and PNG images
-- HTTP/1.1 over the Broadband Adapter
+- HTTP/1.1 and HTTPS (TLS 1.2, certificates checked on the console)
+- Broadband Adapter, LAN adapter, W5500, or a DreamPi over the modem or serial
+- Cookies, kept on the VMU; VMU save downloads and uploads
+- Dreamcast keyboard and mouse
 - History, bookmarks, scrolling, and pointer control
 - ADX, MIDI, and SWF audio
 - SWF 4 rendering and ActionScript
 - Java applets targeting the JDK 1.1 API
 
-TLS, modem support, cookies, JavaScript, and multipart form uploads are not
-implemented. See the
+JavaScript is not implemented. See the
 [compatibility matrix](Docs/dc-compat.md) for details.
 
 ## Build
 
-Requires [KallistiOS](https://github.com/KallistiOS/KallistiOS), a supported
-SH-4 toolchain, and GNU Make.
+Requires [KallistiOS](https://github.com/KallistiOS/KallistiOS) with its
+libppp addon and BearSSL port, a supported SH-4 toolchain, and GNU Make. The
+KallistiOS patches in [`dc99/kos-patches`](dc99/kos-patches/README.md) are
+recommended, and needed for dependable modem use.
+
+The first https page downloads the current Mozilla CA list (about 230 KB) into
+RAM, checked against a built-in root. Certificate dates are checked against
+the time that download reports, so the console clock does not need to be set.
 
 ```sh
 make

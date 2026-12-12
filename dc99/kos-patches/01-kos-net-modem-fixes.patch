@@ -1,0 +1,521 @@
+KallistiOS fixes from WoWDC (third_party/kos/wowdc-kos-local.patch), only the parts a browser
+needs: TCP retransmission timer and window updates, poll wakeups, BBA DMA fallback, modem DSP
+handshake timeout, keyboard attach, iso9660 deadlock. Against KOS 7d0972e3. Apply first.
+
+diff --git a/kernel/arch/dreamcast/fs/fs_iso9660.c b/kernel/arch/dreamcast/fs/fs_iso9660.c
+index 8a95739..ee38a6e 100644
+--- a/kernel/arch/dreamcast/fs/fs_iso9660.c
++++ b/kernel/arch/dreamcast/fs/fs_iso9660.c
+@@ -215,13 +215,18 @@ static cache_block_t *dcache[NUM_CACHE_BLOCKS];     /* data cache */
+ static unsigned char *cache_data;
+ static cache_block_t *caches;
+ 
+-/* Cache modification mutex */
+-static mutex_t cache_mutex;
++/* Mutex protecting all of the driver's shared state: the block caches, the
++   per-disc info, the list of open files and the current stream.
++
++   Cache blocks are handed out by index, and the index of a block changes
++   whenever another block gets graduated; so the lock must be held not only
++   while looking up a block, but for as long as its data is being used. For
++   that reason it is taken once in each of the VFS entry points, and all of
++   the internal functions below expect it to be held by their caller. */
++static mutex_t iso_mutex;
+ 
+ /* Clears all cache blocks */
+ static void bclear_cache(cache_block_t **cache) {
+-    mutex_lock_scoped(&cache_mutex);
+-
+     for(size_t i = 0; i < NUM_CACHE_BLOCKS; i++)
+         cache[i]->sector = (uint32_t)-1;
+ }
+@@ -245,20 +250,15 @@ static void bgrad_cache(cache_block_t **cache, int block) {
+ /* Pulls the requested sector into a cache block and returns the cache
+    block index. Note that the sector in question may already be in the
+    cache, in which case it just returns the containing block. */
+-static void iso_break_all(void);
+-static void iso_abort_stream(bool lock);
++static void iso_abort_stream(void);
+ static int bread_cache(cache_block_t **cache, uint32_t sector) {
+-    int i, j, rv;
+-
+-    rv = -1;
+-    mutex_lock(&cache_mutex);
++    int i, j;
+ 
+     /* Look for a pre-existing cache block */
+     for(i = NUM_CACHE_BLOCKS - 1; i >= 0; i--) {
+         if(cache[i]->sector == sector) {
+             bgrad_cache(cache, i);
+-            rv = NUM_CACHE_BLOCKS - 1;
+-            goto bread_exit;
++            return NUM_CACHE_BLOCKS - 1;
+         }
+     }
+ 
+@@ -272,7 +272,7 @@ static int bread_cache(cache_block_t **cache, uint32_t sector) {
+         i = 0;
+     }
+ 
+-    iso_abort_stream(cache == icache);
++    iso_abort_stream();
+     // dbglog(DBG_DEBUG, "Stream stop for %s read\n", cache == icache ? "cached" : "inode");
+ 
+     /* Load the requested block */
+@@ -285,20 +285,16 @@ static int bread_cache(cache_block_t **cache, uint32_t sector) {
+             init_percd();
+         }
+ 
+-        rv = -1;
+-        goto bread_exit;
++        return -1;
+     }
+ 
+     cache[i]->sector = sector;
+ 
+     /* Move it to the most-recently-used position */
+     bgrad_cache(cache, i);
+-    rv = NUM_CACHE_BLOCKS - 1;
+ 
+     /* Return the new cache block index */
+-bread_exit:
+-    mutex_unlock(&cache_mutex);
+-    return rv;
++    return NUM_CACHE_BLOCKS - 1;
+ }
+ 
+ /* read data block */
+@@ -332,6 +328,7 @@ static iso_dirent_t root_dirent;
+ 
+ /* Per-disc initialization; this is done every time it's discovered that
+    a new CD has been inserted. */
++static void iso_reset_locked(void);
+ static int init_percd(void) {
+     int     i, blk;
+     cd_toc_t   toc;
+@@ -339,7 +336,7 @@ static int init_percd(void) {
+     dbglog(DBG_NOTICE, "fs_iso9660: disc change detected\n");
+ 
+     /* Start off with no cached blocks and no open files*/
+-    iso_reset();
++    iso_reset_locked();
+ 
+     /* Locate the root session */
+     if((i = cdrom_reinit()) != 0) {
+@@ -588,8 +585,6 @@ typedef struct iso_fd {
+ 
+ static TAILQ_HEAD(iso_fd_queue, iso_fd) iso_fd_queue;
+ 
+-/* Mutex for protecting access to the iso_fd_queue */
+-static mutex_t fh_mutex;
+ static iso_fd_t *stream_fd = NULL;
+ 
+ /* Break all of our open file descriptor. This is necessary when the disc
+@@ -599,25 +594,17 @@ static iso_fd_t *stream_fd = NULL;
+ static inline void iso_break_all(void) {
+     iso_fd_t *fd;
+ 
+-    mutex_lock_scoped(&fh_mutex);
+-
+     TAILQ_FOREACH(fd, &iso_fd_queue, next) {
+         fd->broken = true;
+     }
+ }
+ 
+ /* Abort the current stream. */
+-static inline void iso_abort_stream(bool lock) {
++static inline void iso_abort_stream(void) {
+     if(stream_fd) {
+-        if(lock)
+-            mutex_lock(&fh_mutex);
+-
+         cdrom_stream_stop(false);
+         stream_fd->stream_part = 0;
+         stream_fd = NULL;
+-
+-        if(lock)
+-            mutex_unlock(&fh_mutex);
+     }
+ }
+ 
+@@ -634,6 +621,8 @@ static void * iso_open(vfs_handler_t * vfs, const char *fn, int mode) {
+         return 0;
+     }
+ 
++    mutex_lock_scoped(&iso_mutex);
++
+     /* Do this only when we need to (this is still imperfect) */
+     if(!percd_done && init_percd() < 0) {
+         errno = ENODEV;
+@@ -666,8 +655,6 @@ static void * iso_open(vfs_handler_t * vfs, const char *fn, int mode) {
+         .stream_data = {0},
+     };
+ 
+-    mutex_lock_scoped(&fh_mutex);
+-
+     TAILQ_INSERT_TAIL(&iso_fd_queue, fd, next);
+ 
+     return fd;
+@@ -677,10 +664,10 @@ static void * iso_open(vfs_handler_t * vfs, const char *fn, int mode) {
+ static int iso_close(void * h) {
+     iso_fd_t *fd = (iso_fd_t *)h;
+ 
+-    mutex_lock_scoped(&fh_mutex);
++    mutex_lock_scoped(&iso_mutex);
+ 
+     if(fd == stream_fd) {
+-        iso_abort_stream(false);
++        iso_abort_stream();
+         // dbglog(DBG_DEBUG, "Stream stop on close, fd=%p\n", fd);
+     }
+ 
+@@ -703,6 +690,8 @@ static ssize_t iso_read(void *h, void *buf, size_t bytes) {
+     uint32_t sector;
+     iso_fd_t *fd = (iso_fd_t *)h;
+ 
++    mutex_lock_scoped(&iso_mutex);
++
+     /* Check that the fd is valid */
+     if(fd->first_extent == 0 || fd->broken) {
+         errno = EBADF;
+@@ -711,7 +700,6 @@ static ssize_t iso_read(void *h, void *buf, size_t bytes) {
+ 
+     rv = 0;
+     outbuf = (uint8_t *)buf;
+-    mutex_lock(&fh_mutex);
+ 
+     /* Read zero or more sectors into the buffer from the current pos */
+     while(bytes > 0) {
+@@ -761,7 +749,7 @@ static ssize_t iso_read(void *h, void *buf, size_t bytes) {
+                     req_size = (req_size + 2048) & ~2047;
+                 }
+                 if(stream_fd) {
+-                    iso_abort_stream(false);
++                    iso_abort_stream();
+                     // dbglog(DBG_DEBUG, "Stream stop for file fd: %p -> %p\n", stream_fd, fd);
+                 }
+                 c = cdrom_stream_start(sector + 150, req_size / 2048, true);
+@@ -789,7 +777,7 @@ static ssize_t iso_read(void *h, void *buf, size_t bytes) {
+             }
+ 
+             if(remain_size == 0) {
+-                iso_abort_stream(false);
++                iso_abort_stream();
+                 // dbglog(DBG_DEBUG, "Stream stop on end, fd=%p\n", fd);
+             }
+             goto end_loop;
+@@ -812,7 +800,7 @@ static ssize_t iso_read(void *h, void *buf, size_t bytes) {
+             //         toread, remain_size, fd->stream_part, outbuf, fd);
+ 
+             if(remain_size == 0) {
+-                iso_abort_stream(false);
++                iso_abort_stream();
+                 // dbglog(DBG_DEBUG, "Stream stop on end, fd=%p\n", fd);
+             }
+             goto end_loop;
+@@ -850,12 +838,10 @@ end_loop:
+         rv += toread;
+     }
+ 
+-    mutex_unlock(&fh_mutex);
+     return rv;
+ 
+ read_error:
+     errno = EIO;
+-    mutex_unlock(&fh_mutex);
+     return -1;
+ }
+ 
+@@ -864,6 +850,8 @@ static off_t iso_seek(void * h, off_t offset, int whence) {
+     uint32_t old_ptr;
+     iso_fd_t *fd = (iso_fd_t *)h;
+ 
++    mutex_lock_scoped(&iso_mutex);
++
+     /* Check that the fd is valid */
+     if(fd->first_extent == 0 || fd->broken) {
+         errno = EBADF;
+@@ -909,7 +897,7 @@ static off_t iso_seek(void * h, off_t offset, int whence) {
+     if(fd->ptr > fd->size) fd->ptr = fd->size;
+ 
+     if(fd == stream_fd && old_ptr != fd->ptr) {
+-        iso_abort_stream(true);
++        iso_abort_stream();
+         // dbglog(DBG_DEBUG, "Stream stop on seek: %ld != %ld\n", old_ptr, fd->ptr);
+     }
+ 
+@@ -969,6 +957,8 @@ static const dirent_t *iso_readdir(void * h) {
+ 
+     iso_fd_t *fd = (iso_fd_t *)h;
+ 
++    mutex_lock_scoped(&iso_mutex);
++
+     if(fd->first_extent == 0 || !fd->dir || fd->broken) {
+         errno = EBADF;
+         return NULL;
+@@ -1070,6 +1060,8 @@ static int iso_ioctl(void *h, int cmd, va_list ap) {
+ static int iso_rewinddir(void * h) {
+     iso_fd_t *fd = (iso_fd_t *)h;
+ 
++    mutex_lock_scoped(&iso_mutex);
++
+     if(fd->first_extent == 0 || !fd->dir || fd->broken) {
+         errno = EBADF;
+         return -1;
+@@ -1080,11 +1072,17 @@ static int iso_rewinddir(void * h) {
+     return 0;
+ }
+ 
+-int iso_reset(void) {
++static void iso_reset_locked(void) {
+     iso_break_all();
+     bclear();
+-    iso_abort_stream(false);
++    iso_abort_stream();
+     percd_done = false;
++}
++
++int iso_reset(void) {
++    mutex_lock_scoped(&iso_mutex);
++
++    iso_reset_locked();
+     return 0;
+ }
+ 
+@@ -1134,6 +1132,8 @@ static int iso_stat(vfs_handler_t *vfs, const char *path, struct stat *st,
+         return 0;
+     }
+ 
++    mutex_lock_scoped(&iso_mutex);
++
+     /* Do this only when we need to (this is still imperfect) */
+     if(!percd_done && init_percd() < 0) {
+         errno = ENODEV;
+@@ -1270,8 +1270,7 @@ void fs_iso9660_init(void) {
+     TAILQ_INIT(&iso_fd_queue);
+ 
+     /* Init thread mutexes */
+-    mutex_init(&cache_mutex, MUTEX_TYPE_NORMAL);
+-    mutex_init(&fh_mutex, MUTEX_TYPE_NORMAL);
++    mutex_init(&iso_mutex, MUTEX_TYPE_NORMAL);
+ 
+     /* Allocate cache block space, properly aligned for DMA access */
+     cache_data = aligned_alloc(32, 2 * NUM_CACHE_BLOCKS * 2048);
+@@ -1306,8 +1305,7 @@ void fs_iso9660_shutdown(void) {
+     free(caches);
+ 
+     /* Free muteces */
+-    mutex_destroy(&cache_mutex);
+-    mutex_destroy(&fh_mutex);
++    mutex_destroy(&iso_mutex);
+ 
+     nmmgr_handler_remove(&vh.nmmgr);
+ }
+diff --git a/kernel/arch/dreamcast/hardware/maple/keyboard.c b/kernel/arch/dreamcast/hardware/maple/keyboard.c
+index 8d56b59..8c1fe5f 100644
+--- a/kernel/arch/dreamcast/hardware/maple/keyboard.c
++++ b/kernel/arch/dreamcast/hardware/maple/keyboard.c
+@@ -796,7 +796,7 @@ static int kbd_attach(maple_driver_t *drv, maple_device_t *dev) {
+     }
+ 
+     /* Zero out private state data */
+-    memset(state + sizeof(kbd_state_t), 0,
++    memset(state + 1, 0,
+             sizeof(kbd_state_private_t) - sizeof(kbd_state_t));
+ 
+     return 0;
+diff --git a/kernel/arch/dreamcast/hardware/modem/modem.c b/kernel/arch/dreamcast/hardware/modem/modem.c
+index f71146d..2c38615 100644
+--- a/kernel/arch/dreamcast/hardware/modem/modem.c
++++ b/kernel/arch/dreamcast/hardware/modem/modem.c
+@@ -14,6 +14,19 @@
+ #include "dc/modem/modem.h"
+ #include "mintern.h"
+ 
++/* WoWDC local: the DSP memory-access handshake (MEACC) can fail to clear on
++   a degrading line. dspRead16 runs from the modem IRQ (EQM monitor), so the
++   unbounded spin froze the whole console. Give up after 2 ms. */
++static int dspWaitMeacc(void) {
++    uint64_t start = timer_us_gettime64();
++
++    while(modemRead(REGLOC(0x1D)) & 0x80)
++        if(timer_us_gettime64() - start > 2000)
++            return 0;
++
++    return 1;
++}
++
+ #define MODEM_TIMEOUT_MS 215
+ 
+ void modemHardReset(void);
+@@ -853,7 +866,7 @@ int dspWrite8(unsigned char meaddl, unsigned char meaddh,
+ 
+     /* MEACC is cleared and NEWS is set when the write completes */
+     /* Put some sort of timeout here instead */
+-    while(modemRead(REGLOC(0x1D)) & 0x80);
++    (void)dspWaitMeacc();
+ 
+     /* Clear MEMW now because only 8 bits of data is being written */
+     modemClearBits(REGLOC(0x1D), 0x20);
+@@ -891,7 +904,7 @@ int dspWrite16(unsigned char meaddl, unsigned char meaddh,
+     modemSetBits(REGLOC(0x1D), 0x80);
+ 
+     /* Wait for the write to complete */
+-    while(modemRead(REGLOC(0x1D)) & 0x80);
++    (void)dspWaitMeacc();
+ 
+     /* Clear MEMW to tell the MDP that no more data is to be written */
+     modemClearBits(REGLOC(0x1D), 0x20);
+@@ -932,7 +945,7 @@ int dspWrite16x2(unsigned char meaddl1, unsigned char meaddh1,
+     modemSetBits(REGLOC(0x1D), 0x80);
+ 
+     /* Put some sort of timeout here instead */
+-    while(modemRead(REGLOC(0x1D)) & 0x80);
++    (void)dspWaitMeacc();
+ 
+     /*************************************
+      * Write the second byte into memory *
+@@ -961,7 +974,7 @@ int dspWrite16x2(unsigned char meaddl1, unsigned char meaddh1,
+     /* Set MEMACC. This tells the DSP that the data is ready to be written */
+     modemSetBits(REGLOC(0x1D), 0x80);
+ 
+-    while(modemRead(REGLOC(0x1D)) & 0x80);
++    (void)dspWaitMeacc();
+ 
+     /* Clear MEMW because the 2 bytes of data have been written */
+     modemClearBits(REGLOC(0x1D), 0x20);
+@@ -992,8 +1005,8 @@ unsigned char dspRead8(unsigned char meaddl, unsigned char meaddh) {
+     modemSetBits(REGLOC(0x1D), 0x80);
+ 
+     /* Wait for the MEACC bit to be cleared */
+-    /* Put a timeout or something here instead */
+-    while(modemRead(REGLOC(0x1D)) & 0x80);
++    if(!dspWaitMeacc())
++        return 0;
+ 
+     /* Return the data that's in the MEDAL register */
+     return modemRead(REGLOC(0x18));
+diff --git a/kernel/arch/dreamcast/hardware/network/broadband_adapter.c b/kernel/arch/dreamcast/hardware/network/broadband_adapter.c
+index bc6a603..10832aa 100644
+--- a/kernel/arch/dreamcast/hardware/network/broadband_adapter.c
++++ b/kernel/arch/dreamcast/hardware/network/broadband_adapter.c
+@@ -629,11 +629,22 @@ static bool bba_tx_dma(const uint8_t *pkt, int len) {
+ 
+     /* Blocking DMA copy into the current TX buffer. Keep interrupts active to
+        queue up RX packets. */
+-    g2_dma_transfer((void *)pkt, (void *)txdesc[rtl.cur_tx], aligned,
+-                    1,             /* block */
+-                    NULL, NULL,    /* no callback */
+-                    G2_DMA_TO_G2,
+-                    0, G2_DMA_CHAN_BBA, 0);
++    /* A refused transfer (channel still marked busy, bad alignment) left
++       the TX buffer holding an older frame, which went out with this
++       frame's length. Release the channel and let the caller use PIO. */
++    if(g2_dma_transfer((void *)pkt, (void *)txdesc[rtl.cur_tx], aligned,
++                       1,             /* block */
++                       NULL, NULL,    /* no callback */
++                       G2_DMA_TO_G2,
++                       0, G2_DMA_CHAN_BBA, 0) < 0) {
++        irq_disable_scoped();
++        dma_used = 0;
++
++        if(!(g2_read_8(NIC(RT_CHIPCMD)) & RT_CMD_RX_BUF_EMPTY))
++            bba_rx();
++
++        return false;
++    }
+ 
+     if(remainder) {
+         g2_fifo_wait();
+diff --git a/kernel/net/net_tcp.c b/kernel/net/net_tcp.c
+index 074966d..354b241 100644
+--- a/kernel/net/net_tcp.c
++++ b/kernel/net/net_tcp.c
+@@ -2240,6 +2240,13 @@ static void tcp_send_data(struct tcp_sock *sock, int resend) {
+     uint32_t seq, unacked, head;
+     int v4;
+     uint32_t v4src = 0, v4dst = 0;
++    /* Retransmission timer (RFC 6298 5.1): start it when nothing was in
++       flight, restart it on a retransmission, and otherwise leave it
++       running. Restarting it on every new send meant a sender writing more
++       often than once per RTO never retransmitted a lost segment: the peer
++       waited for the hole while the stream kept growing behind it until the
++       send buffer filled. */
++    int restart_timer = resend || sock->data.snd.nxt == sock->data.snd.una;
+ 
+     if(!resend) {
+         seq = sock->data.snd.nxt;
+@@ -2322,7 +2329,9 @@ static void tcp_send_data(struct tcp_sock *sock, int resend) {
+                           &sock->remote_addr.sin6_addr);
+     }
+ 
+-    sock->data.timer = timer_ms_gettime64();
++    if(restart_timer)
++        sock->data.timer = timer_ms_gettime64();
++
+     sock->data.sndbuf_head = head;
+     sock->data.snd.nxt = seq;
+ }
+@@ -2554,6 +2563,11 @@ static int synsent_pkt(netif_t *src, const struct in6_addr *srca,
+ 
+         s->data.snd.mss = mss > 1460 ? 1460 : mss;
+         s->data.snd.wnd = htons(tcp->wnd);
++        /* SND.WL1/WL2 <- SEG.SEQ/SEG.ACK (RFC 793). Left at 0, a peer ISN in
++           the upper half of the sequence space made every later window
++           update fail the SEQ_LT(wl1, seq) test. */
++        s->data.snd.wl1 = seq;
++        s->data.snd.wl2 = ack;
+ 
+         if(gotack) {
+             s->data.snd.una = ack;
+@@ -2758,6 +2772,12 @@ static int process_pkt(netif_t *src, const struct in6_addr *srca,
+         s->poll_pending |= (POLLWRNORM | POLLWRBAND);
+         cond_signal(&s->data.send_cv);
+ 
++        /* New data acknowledged: restart the retransmission timer for what
++           is still outstanding (RFC 6298 5.3). */
++        if(s->state == TCP_STATE_ESTABLISHED ||
++                s->state == TCP_STATE_CLOSE_WAIT)
++            s->data.timer = timer_ms_gettime64();
++
+         if(s->data.sndbuf_acked >= s->sndbuf_sz)
+             s->data.sndbuf_acked -= s->sndbuf_sz;
+ 
+@@ -2957,6 +2977,8 @@ static int net_tcp_input(netif_t *src, int domain, const void *hdr,
+     struct tcp_sock *s;
+     int rv = -1;
+     uint16_t c;
++    short poll_ev = 0;
++    file_t poll_fd = FILEHND_INVALID;
+ 
+     switch(domain) {
+         case AF_INET:
+@@ -3035,20 +3057,21 @@ static int net_tcp_input(netif_t *src, int domain, const void *hdr,
+                 break;
+         }
+ 
+-        short poll_ev = s->poll_pending;
+-        file_t poll_fd = s->sock;
++        poll_ev = s->poll_pending;
++        poll_fd = s->sock;
+         s->poll_pending = 0;
+ 
+         mutex_unlock(&s->mutex);
+-
+-        /* Fire poll wakeups after releasing sock->mutex to avoid the
+-           poll-mutex / sock->mutex ABBA deadlock. */
+-        if(poll_ev)
+-            __poll_event_trigger(poll_fd, poll_ev);
+     }
+ 
+     rwsem_read_unlock(&tcp_sem);
+ 
++    /* Fire poll wakeups after releasing both locks: poll() takes tcp_sem
++       while holding its own mutex. The socket may be gone by now, so only
++       the copied values are used. */
++    if(poll_ev)
++        __poll_event_trigger(poll_fd, poll_ev);
++
+     /* If we get in here, something went wrong... Send a RST. */
+     if(rv && !(flags & TCP_FLAG_RST)) {
+         tcp_bpkt_rst(src, &srca, &dsta, tcp, size - TCP_GET_OFFSET(flags));

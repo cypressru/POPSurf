@@ -1,0 +1,392 @@
+WoWDC local KallistiOS patch: libppp: transmit no longer takes the PPP state mutex (deadlock with the TCP socket mutex) or holds a lock while spinning; PPP thread sleeps on modem receive (apply after wowdc-kos-modem-rxbuf.patch)
+Applies after wowdc-kos-local.patch, against KOS 7d0972e3.
+
+--- a/addons/libppp/ppp.c
++++ b/addons/libppp/ppp.c
+@@ -32,6 +32,9 @@
+ #define EXPECT_CONTROL 3
+ #define EXPECT_DATA    4
+ 
++/* Longest the PPP thread sleeps waiting for receive data (ms). */
++#define PPP_RX_WAIT_MS 5
++
+ static ppp_state_t ppp_state;
+ static mutex_t mutex = RECURSIVE_MUTEX_INITIALIZER;
+ static semaphore_t established_sem = SEM_INITIALIZER(0);
+@@ -70,33 +73,97 @@
+     return accm[pos1] & (1 << pos2);
+ }
+ 
+-int ppp_send(const uint8_t *data, size_t len, uint16_t proto) {
+-    uint8_t tmp[5];
+-    uint16_t fcs = INITIAL_FCS;
+-    size_t i, j, run_len = 0;
++/* WoWDC local: frames are serialized by tx_mutex, not the state mutex. A
++   frame takes up to half a second to clock out of a 33.6k modem, and holding
++   the state mutex for that long kept the PPP thread from draining the
++   receive side. Lock order: mutex, then tx_mutex (never the reverse). */
++static mutex_t tx_mutex = RECURSIVE_MUTEX_INITIALIZER;
++
++/* Optional "wait for receive data" hook a device can install (the modem
++   does). Called by the PPP thread with no locks held when the device had
++   nothing to read. */
++static void (*rx_wait)(int ms);
++
++void _ppp_set_rx_wait(void (*fn)(int ms)) {
++    rx_wait = fn;
++}
++
++int _ppp_tx_lock(void) {
++    if(irq_inside_int())
++        return mutex_trylock(&tx_mutex);
++
++    return mutex_lock(&tx_mutex);
++}
++
++void _ppp_tx_unlock(void) {
++    mutex_unlock(&tx_mutex);
++}
++
++/* Send len bytes of frame content, escaping as required, updating the FCS. */
++static void tx_escaped(ppp_device_t *dev, uint32_t *accm, const uint8_t *data,
++                       size_t len, uint16_t *fcsp) {
++    uint8_t tmp[2];
++    uint16_t fcs = *fcsp;
++    size_t j, run_len = 0;
+     const uint8_t *run_start = data;
+ 
+-    /* We can't use mutex_lock() inside an IRQ, so we have this song and dance
+-       with mutex_trylock() instead in that case. */
+-    if(irq_inside_int()) {
+-        if(mutex_trylock(&mutex)) {
+-            errno = EAGAIN;
+-            return -1;
++    for(j = 0; j < len; ++j) {
++        if(check_accm_bit(accm, data[j])) {
++            /* Send everything up to this point. */
++            if(run_len)
++                dev->tx(dev, run_start, run_len, 0);
++
++            /* Escape the current byte and send it. */
++            tmp[0] = ESCAPE_CHAR;
++            tmp[1] = data[j] ^ 0x20;
++            dev->tx(dev, tmp, 2, 0);
++
++            /* Restart the run counter. */
++            run_start = data + j + 1;
++            run_len = 0;
+         }
+-    }
+-    else {
+-        mutex_lock(&mutex);
++        else {
++            ++run_len;
++        }
++
++        fcs = (fcs >> 8) ^ fcstab[(fcs ^ data[j]) & 0xFF];
+     }
+ 
+-    if(!ppp_state.device) {
+-        mutex_unlock(&mutex);
++    /* Send anything left over. */
++    if(run_len)
++        dev->tx(dev, run_start, run_len, 0);
++
++    *fcsp = fcs;
++}
++
++/* Send one frame. */
++static int ppp_send_frame(const uint8_t *data, size_t len, uint16_t proto) {
++    uint8_t tmp[5];
++    uint32_t accm[8];
++    uint8_t pbytes[2];
++    uint16_t fcs = INITIAL_FCS;
++    ppp_device_t *dev;
++    size_t i;
++
++    /* WoWDC local: snapshot what framing needs without taking the state
++       mutex. The PPP thread holds that mutex while it hands a received
++       datagram to the TCP stack, which then waits for the socket's mutex;
++       an application thread sending on that socket holds the socket mutex
++       and used to wait here for the state mutex: a deadlock (seen as a
++       stalled bulk transfer). The device only changes while the link is
++       dead, and each ACCM word is written atomically (escaping by either
++       the old or the new map is valid while LCP changes it). */
++    dev = *(ppp_device_t *volatile *)&ppp_state.device;
++
++    if(!dev || *(volatile int *)&ppp_state.phase == PPP_PHASE_DEAD) {
+         errno = ENETDOWN;
+         return -1;
+     }
+ 
+-    if(ppp_state.phase == PPP_PHASE_DEAD) {
+-        mutex_unlock(&mutex);
+-        errno = ENETDOWN;
++    memcpy(accm, ppp_state.out_accm, sizeof(accm));
++
++    if(_ppp_tx_lock()) {
++        errno = EAGAIN;
+         return -1;
+     }
+ 
+@@ -104,7 +171,7 @@
+     i = 0;
+     tmp[i++] = FLAG_SEQUENCE;
+ 
+-    if(check_accm_bit(ppp_state.out_accm, ADDRESS_FIELD)) {
++    if(check_accm_bit(accm, ADDRESS_FIELD)) {
+         tmp[i++] = ESCAPE_CHAR;
+         tmp[i++] = ADDRESS_FIELD ^ 0x20;
+     }
+@@ -112,7 +179,7 @@
+         tmp[i++] = ADDRESS_FIELD;
+     }
+ 
+-    if(check_accm_bit(ppp_state.out_accm, CONTROL_FIELD)) {
++    if(check_accm_bit(accm, CONTROL_FIELD)) {
+         tmp[i++] = ESCAPE_CHAR;
+         tmp[i++] = CONTROL_FIELD ^ 0x20;
+     }
+@@ -123,65 +190,21 @@
+     fcs = (fcs >> 8) ^ fcstab[(fcs ^ ADDRESS_FIELD) & 0xFF];
+     fcs = (fcs >> 8) ^ fcstab[(fcs ^ CONTROL_FIELD) & 0xFF];
+ 
+-    ppp_state.device->tx(ppp_state.device, tmp, i, 0);
++    dev->tx(dev, tmp, i, 0);
+ 
+-    /* Next deal with the PPP protocol field. */
+-    i = 0;
++    /* Next deal with the PPP protocol field, then the data. */
++    pbytes[0] = (uint8_t)(proto >> 8);
++    pbytes[1] = (uint8_t)proto;
++    tx_escaped(dev, accm, pbytes, 2, &fcs);
+ 
+-    if(check_accm_bit(ppp_state.out_accm, (uint8_t)(proto >> 8))) {
+-        tmp[i++] = ESCAPE_CHAR;
+-        tmp[i++] = ((uint8_t)(proto >> 8)) ^ 0x20;
+-    }
+-    else {
+-        tmp[i++] = (uint8_t)(proto >> 8);
+-    }
+-
+-    if(check_accm_bit(ppp_state.out_accm, (uint8_t)proto)) {
+-        tmp[i++] = ESCAPE_CHAR;
+-        tmp[i++] = ((uint8_t)proto) ^ 0x20;
+-    }
+-    else {
+-        tmp[i++] = (uint8_t)proto;
+-    }
+-
+-    fcs = (fcs >> 8) ^ fcstab[(fcs ^ ((uint8_t)(proto >> 8))) & 0xFF];
+-    fcs = (fcs >> 8) ^ fcstab[(fcs ^ ((uint8_t)proto)) & 0xFF];
+-
+-    ppp_state.device->tx(ppp_state.device, tmp, i, 0);
+-
+-    /* Deal with the data now. */
+-    for(j = 0; j < len; ++j) {
+-        if(check_accm_bit(ppp_state.out_accm, data[j])) {
+-            /* Send everything up to this point. */
+-            if(run_len)
+-                ppp_state.device->tx(ppp_state.device, run_start, run_len, 0);
+-
+-            /* Escape the current byte and send it. */
+-            tmp[0] = ESCAPE_CHAR;
+-            tmp[1] = data[j] ^ 0x20;
+-            ppp_state.device->tx(ppp_state.device, tmp, 2, 0);
+-
+-            /* Restart the run counter. */
+-            run_start = data + j + 1;
+-            run_len = 0;
+-        }
+-        else {
+-            ++run_len;
+-        }
+-
+-        fcs = (fcs >> 8) ^ fcstab[(fcs ^ data[j]) & 0xFF];
+-    }
+-
+-    /* Send anything left over. */
+-    if(run_len)
+-        ppp_state.device->tx(ppp_state.device, run_start, run_len, 0);
++    tx_escaped(dev, accm, data, len, &fcs);
+ 
+     /* Finish up with the FCS and tack it onto the end along with an extra flag
+        sequence to mark the end of the packet. */
+     fcs = fcs ^ 0xFFFF;
+     i = 0;
+ 
+-    if(check_accm_bit(ppp_state.out_accm, (uint8_t)(fcs & 0xFF))) {
++    if(check_accm_bit(accm, (uint8_t)(fcs & 0xFF))) {
+         tmp[i++] = ESCAPE_CHAR;
+         tmp[i++] = ((uint8_t)(fcs & 0xFF)) ^ 0x20;
+     }
+@@ -189,7 +212,7 @@
+         tmp[i++] = (uint8_t)(fcs & 0xFF);
+     }
+ 
+-    if(check_accm_bit(ppp_state.out_accm, (uint8_t)((fcs >> 8) & 0xFF))) {
++    if(check_accm_bit(accm, (uint8_t)((fcs >> 8) & 0xFF))) {
+         tmp[i++] = ESCAPE_CHAR;
+         tmp[i++] = ((uint8_t)((fcs >> 8) & 0xFF)) ^ 0x20;
+     }
+@@ -199,14 +222,18 @@
+ 
+     tmp[i++] = FLAG_SEQUENCE;
+ 
+-    ppp_state.device->tx(ppp_state.device, tmp, i, PPP_TX_END_OF_PKT);
++    dev->tx(dev, tmp, i, PPP_TX_END_OF_PKT);
+ 
+     /* Clean up, we're done. */
+-    mutex_unlock(&mutex);
++    _ppp_tx_unlock();
+ 
+     return 0;
+ }
+ 
++int ppp_send(const uint8_t *data, size_t len, uint16_t proto) {
++    return ppp_send_frame(data, len, proto);
++}
++
+ static int ppp_input(void) {
+     uint16_t proto;
+     uint8_t *ptr;
+@@ -245,6 +272,7 @@
+     uint16_t fcs = INITIAL_FCS;
+     ppp_protocol_t *i;
+     uint64_t now;
++    int got_data;
+ 
+     (void)arg;
+ 
+@@ -253,6 +281,7 @@
+ 
+     /* Loop as long as the link is open. */
+     while(ppp_state.phase != PPP_PHASE_DEAD) {
++        got_data = 0;
+         mutex_lock(&mutex);
+ 
+         /* Check if there's any data waiting for us on the device. */
+@@ -260,6 +289,8 @@
+             goto check_timeouts;
+         }
+ 
++        got_data = 1;
++
+         while(data_len--) {
+             ch = *cur++;
+ 
+@@ -393,7 +424,14 @@
+         }
+ 
+         mutex_unlock(&mutex);
+-        thd_pass();
++
++        /* WoWDC local: don't busy-poll an idle device. The modem's hook
++           sleeps on a semaphore its receive interrupt signals (with a short
++           timeout so the protocol timers keep running). */
++        if(!got_data && rx_wait)
++            rx_wait(PPP_RX_WAIT_MS);
++        else
++            thd_pass();
+     }
+ 
+     return NULL;
+--- a/addons/libppp/ppp_internal.h
++++ b/addons/libppp/ppp_internal.h
+@@ -96,6 +96,12 @@
+ /* From ppp.c */
+ int _ppp_enter_phase(int phase);
+ 
++/* WoWDC local: transmit serialization (taken after the state mutex, never
++   before it) and the device receive-wait hook. */
++int _ppp_tx_lock(void);
++void _ppp_tx_unlock(void);
++void _ppp_set_rx_wait(void (*fn)(int ms));
++
+ /* From lcp.c */
+ int _ppp_lcp_init(ppp_state_t *state);
+ 
+--- a/addons/libppp/ppp_modem.c
++++ b/addons/libppp/ppp_modem.c
+@@ -9,6 +9,8 @@
+ 
+ #include <kos/dbglog.h>
+ #include <kos/thread.h>
++#include <kos/sem.h>
++#include <arch/irq.h>
+ 
+ #include <arch/timer.h>
+ 
+@@ -16,6 +18,27 @@
+ 
+ #include <ppp/ppp.h>
+ 
++#include "ppp_internal.h"
++
++/* WoWDC local: signalled from the modem interrupt when receive data arrives
++   in an empty buffer (or the line drops), so the PPP thread can sleep
++   instead of spinning on modem_read_data(). */
++static semaphore_t rx_sem = SEM_INITIALIZER(0);
++
++static void ppp_modem_event(modemEvent_t event) {
++    if(event == MODEM_EVENT_RX_NOT_EMPTY || event == MODEM_EVENT_DISCONNECTED)
++        sem_signal(&rx_sem);
++}
++
++static void ppp_modem_rx_wait(int ms) {
++    /* The handler only fires on empty -> not empty; data may already be
++       queued (the PPP thread read only part of it). */
++    if(modem_has_data())
++        return;
++
++    sem_wait_timed(&rx_sem, ms);
++}
++
+ static int ppp_modem_detect_init(ppp_device_t *self) {
+     (void)self;
+ 
+@@ -25,6 +48,9 @@
+ static int ppp_modem_shutdown(ppp_device_t *self) {
+     (void)self;
+ 
++    _ppp_set_rx_wait(NULL);
++    modem_set_event_handler(NULL);
++
+     if(modem_is_connected())
+         modem_disconnect();
+ 
+@@ -38,10 +64,22 @@
+     (void)self;
+     (void)flags;
+ 
+-    /* As long as we have something to send, do so. */
++    /* As long as we have something to send, do so. WoWDC local: while the
++       modem's transmit buffer is full, yield instead of spinning, and give
++       up if the line dropped (modem_write_data() then always returns 0). */
+     while(done < len) {
+-        /* FIXME: This will loop infinitely if modem_write_data always fails */
+-        done += modem_write_data((unsigned char *)data + done, (int)len - done);
++        int n = modem_write_data((unsigned char *)data + done, (int)len - done);
++
++        if(n > 0) {
++            done += n;
++            continue;
++        }
++
++        if(!modem_is_connected())
++            return -1;
++
++        if(!irq_inside_int())
++            thd_pass();
+     }
+ 
+     return 0;
+@@ -124,6 +162,8 @@
+            modem_get_connection_rate());
+ 
+     /* We connected to the peer successfully, set our device with libppp. */
++    modem_set_event_handler(ppp_modem_event);
++    _ppp_set_rx_wait(ppp_modem_rx_wait);
+     ppp_set_device(&modem_dev);
+ 
+     return 0;
