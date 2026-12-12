@@ -19,7 +19,10 @@
 #include <cctype>
 #include <string>
 #include <memory>
+#include <new>
 #include <vector>
+#include <malloc.h>
+#include <gumbo.h>
 
 /* Defined with the tree scan that is its main caller; declared here because
  * create_element needs the same answer several hundred lines earlier. */
@@ -1308,6 +1311,7 @@ struct ps_document {
     /* Hovered element, in document coordinates. */
     ps_rect hover {};
     bool    has_hover = false;
+    bool    truncated = false;   /* the page was cut short to fit in memory */
 
 
 
@@ -1758,25 +1762,58 @@ void ps_document_destroy(ps_document *doc)
     delete doc;
 }
 
-int ps_document_load_memory(ps_document *doc, const char *html, size_t len)
+/* --- running out of memory -------------------------------------------- */
+
+/* A page's document costs far more heap than its HTML: on the console the
+ * Wikipedia front page (122 KB) took 6.8 MB, and an article is denser still.
+ * Without a guard, a big page ends in std::bad_alloc and the console aborts.
+ * So a page is first cut to what the free heap should hold, and if building it
+ * runs out anyway, everything it allocated is given back and it is built
+ * again from half as much HTML. */
+#define PS_DOC_RESERVE  (1536L * 1024)  /* left for pictures, fonts and the network */
+#define PS_DOC_COST     48              /* heap per byte of HTML to plan with (console, real pages) */
+#define PS_DOC_MIN_HTML (16 * 1024)     /* below this, show the "too big" page instead */
+
+static const char k_too_big_html[] =
+    "<html><body style='background:#0c0e11;color:#e8e4dc;font-family:sans-serif'>"
+    "<h2>This page is too big</h2><p>It does not fit in the Dreamcast's memory.</p>"
+    "</body></html>";
+
+static void throw_oom(void) { throw std::bad_alloc(); }
+
+#ifdef _arch_dreamcast
+extern "C" void *sbrk(ptrdiff_t);   /* (newlib hides it under strict -std=c++17) */
+#endif
+
+static long doc_mem_free(void)
 {
-    if(!doc || !html)
-        return -1;
+#ifdef _arch_dreamcast
+    struct mallinfo mi = mallinfo();
+    uint32_t top = (uint32_t)_arch_mem_top, brk = (uint32_t)sbrk(0);
+    return (long)mi.fordblks + (long)(top > brk ? top - brk : 0);
+#else
+    return 64L * 1024 * 1024;
+#endif
+}
 
+/* The longest prefix of html no longer than cap that ends just before a tag,
+ * so the cut never leaves half a tag behind. */
+static size_t cut_before_tag(const char *html, size_t len, size_t cap)
+{
+    size_t n;
+
+    if(len <= cap)
+        return len;
+    for(n = cap; n > 0 && html[n] != '<'; n--)
+        ;
+    return n ? n : cap;
+}
+
+/* Builds and lays out doc from html. Throws std::bad_alloc when the heap runs
+ * out; the caller cleans up. */
+static int build_document(ps_document *doc, const char *html, size_t len)
+{
     std::string src(html, len);
-
-    /* The old tree is about to be released, and the focused control lived in
-     * it. */
-    doc->container.clear_focus();
-    doc->container.forget_applets();
-    doc->container.clear_animated();
-    doc->has_hover = false;
-
-    doc->frames.clear();
-    doc->focus_frame = 0;
-
-    /* DC99 edition: let the old page go before the new one is built, so the two never sit in memory together. */
-    doc->doc.reset();
 
     doc->doc = litehtml::document::createFromString(src.c_str(),
                                                     &doc->container);
@@ -1820,6 +1857,96 @@ int ps_document_load_memory(ps_document *doc, const char *html, size_t len)
     doc->doc->render((litehtml::pixel_t)doc->view_w);
     scan_bgsound(doc);
     return 0;
+}
+
+/* After std::bad_alloc: give back what the failed build held. */
+static void drop_failed_build(ps_document *doc)
+{
+    gumbo_free_all();
+    doc->container.clear_focus();
+    doc->container.forget_applets();
+    doc->container.clear_animated();
+    doc->has_hover = false;
+    doc->frames.clear();
+    doc->focus_frame = 0;
+    doc->doc.reset();
+}
+
+/* The page could not even be laid out again (pictures arriving, a resize):
+ * replace it with the short "too big" page rather than abort. */
+static void too_big(ps_document *doc)
+{
+    drop_failed_build(doc);
+    doc->truncated = true;
+    printf("popsurf: page ran out of memory, showing the too-big page\n");
+    try {
+        build_document(doc, k_too_big_html, sizeof k_too_big_html - 1);
+    }
+    catch(const std::bad_alloc &) {
+        drop_failed_build(doc);
+    }
+}
+
+int ps_document_load_memory(ps_document *doc, const char *html, size_t len)
+{
+    size_t cap = len;
+    long   budget;
+
+    if(!doc || !html)
+        return -1;
+
+    gumbo_oom_hook = throw_oom;
+
+    /* The old tree is about to be released, and the focused control lived in
+     * it. */
+    doc->container.clear_focus();
+    doc->container.forget_applets();
+    doc->container.clear_animated();
+    doc->has_hover = false;
+    doc->truncated = false;
+
+    doc->frames.clear();
+    doc->focus_frame = 0;
+
+    /* DC99 edition: let the old page go before the new one is built, so the two never sit in memory together. */
+    doc->doc.reset();
+
+    budget = doc_mem_free() - PS_DOC_RESERVE;
+    if(budget < (long)PS_DOC_MIN_HTML * PS_DOC_COST)
+        budget = (long)PS_DOC_MIN_HTML * PS_DOC_COST;
+    if(cap > (size_t)(budget / PS_DOC_COST))
+        cap = (size_t)(budget / PS_DOC_COST);
+
+    for(;;) {
+        size_t use = cut_before_tag(html, len, cap);
+
+        try {
+            int rc = build_document(doc, html, use);
+
+            if(rc == 0 && use < len) {
+                doc->truncated = true;
+                printf("popsurf: page cut to %u of %u bytes to fit in memory\n",
+                       (unsigned)use, (unsigned)len);
+            }
+            return rc;
+        }
+        catch(const std::bad_alloc &) {
+            drop_failed_build(doc);
+            printf("popsurf: out of memory building %u bytes of HTML\n",
+                   (unsigned)use);
+            if(use <= PS_DOC_MIN_HTML)
+                break;
+            cap = use / 2;
+        }
+    }
+
+    too_big(doc);
+    return doc->doc ? 0 : -1;
+}
+
+int ps_document_truncated(const ps_document *doc)
+{
+    return doc && doc->truncated ? 1 : 0;
 }
 
 /* --- frames ---------------------------------------------------------- */
@@ -1875,12 +2002,21 @@ int ps_document_frame_load(ps_document *doc, int i, const char *html,
     if(base)
         f.container->set_base(base);
 
-    f.doc = litehtml::document::createFromString(src.c_str(),
-                                                 f.container.get());
-    if(!f.doc)
-        return -1;
+    try {
+        f.doc = litehtml::document::createFromString(src.c_str(),
+                                                     f.container.get());
+        if(!f.doc)
+            return -1;
 
-    f.doc->render((litehtml::pixel_t)(f.rect.x1 - f.rect.x0));
+        f.doc->render((litehtml::pixel_t)(f.rect.x1 - f.rect.x0));
+    }
+    catch(const std::bad_alloc &) {
+        gumbo_free_all();
+        f.container->clear_focus();
+        f.doc.reset();
+        printf("popsurf: frame too big for memory\n");
+        return -1;
+    }
     f.height = (int)f.doc->height();
     f.loaded = true;
     return 0;
@@ -1924,7 +2060,12 @@ void ps_document_render(ps_document *doc, int width)
         return;
 
     doc->view_w = width;
-    doc->doc->render((litehtml::pixel_t)width);
+    try {
+        doc->doc->render((litehtml::pixel_t)width);
+    }
+    catch(const std::bad_alloc &) {
+        too_big(doc);
+    }
 }
 
 void ps_document_set_view_h(ps_document *doc, int height)
@@ -1952,8 +2093,15 @@ void ps_document_set_view_h(ps_document *doc, int height)
         if(f.container)
             f.container->set_view_size(f.rect.x1 - f.rect.x0,
                                        f.rect.y1 - f.rect.y0);
-        if(f.doc)
-            f.doc->render((litehtml::pixel_t)(f.rect.x1 - f.rect.x0));
+        if(f.doc) {
+            try {
+                f.doc->render((litehtml::pixel_t)(f.rect.x1 - f.rect.x0));
+            }
+            catch(const std::bad_alloc &) {
+                f.container->clear_focus();
+                f.doc.reset();
+            }
+        }
 
         f.height = f.doc ? (int)f.doc->height() : 0;
 
@@ -1993,7 +2141,12 @@ void ps_document_relayout(ps_document *doc)
     /* The hover rect was measured against the old layout, so it is stale the
      * moment boxes move. The next mouse move re-establishes it. */
     doc->has_hover = false;
-    doc->doc->render((litehtml::pixel_t)doc->view_w);
+    try {
+        doc->doc->render((litehtml::pixel_t)doc->view_w);
+    }
+    catch(const std::bad_alloc &) {
+        too_big(doc);
+    }
 }
 
 int ps_document_height(const ps_document *doc)

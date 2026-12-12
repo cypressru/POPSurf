@@ -624,6 +624,12 @@ typedef struct GumboInternalOptions {
 /** Default options struct; use this with gumbo_parse_with_options. */
 extern const GumboOptions kGumboDefaultOptions;
 
+/* POPSurf: called when the default allocator runs out; it must not return
+ * (POPSurf throws std::bad_alloc). After that, gumbo_free_all() gives back
+ * every block the default allocator handed out, half-built trees included. */
+extern void (*gumbo_oom_hook)(void);
+void gumbo_free_all(void);
+
 /** The output struct containing the results of the parse. */
 typedef struct GumboInternalOutput {
   /**

@@ -107,14 +107,18 @@ PS_FLAGSTAMP := $(BUILD)/.psflags
 $(shell mkdir -p $(BUILD); \
         printf '%s' '$(PS_CFLAGS)' | cmp -s - $(PS_FLAGSTAMP) 2>/dev/null || \
         printf '%s' '$(PS_CFLAGS)' > $(PS_FLAGSTAMP))
-PS_CXXFLAGS := -fno-lto -std=c++17 -fno-rtti -fno-exceptions \
+# Exceptions are on for the document code, litehtml and gumbo (C, -fexceptions,
+# so an exception can unwind through it): a page too big for the heap ends in
+# std::bad_alloc, which ps_document catches and answers with a shorter page
+# instead of the console aborting.
+PS_CXXFLAGS := -fno-lto -std=c++17 -fno-rtti -fexceptions \
                -include vendor/ps_litehtml_compat.h $(PS_INC) $(LH_INC) \
                $(PS_DEFS)
 
 # litehtml, built once into its own archive.
-LH_CXXFLAGS := -DNDEBUG -fno-lto -std=c++17 -fno-rtti -fno-exceptions \
+LH_CXXFLAGS := -DNDEBUG -fno-lto -std=c++17 -fno-rtti -fexceptions \
                -include vendor/ps_litehtml_compat.h $(LH_INC)
-LH_CFLAGS   := -fno-lto -std=c99 -Wno-unused-variable \
+LH_CFLAGS   := -fno-lto -std=c99 -fexceptions -Wno-unused-variable \
                -Wno-unused-but-set-variable -Wno-char-subscripts \
                -I$(LITEHTML)/src/gumbo/include \
                -I$(LITEHTML)/src/gumbo/include/gumbo
@@ -155,11 +159,6 @@ RELEASE_LICENSES := LICENSE LICENSES/Noto-Sans-OFL-1.1.txt \
 all: $(TARGET)
 
 
-
-# litehtml's encodings.cpp requires C++ exceptions.
-$(BUILD)/lh/src/encodings.o: $(LITEHTML)/src/encodings.cpp
-	@mkdir -p $(dir $@)
-	kos-c++ $(filter-out -fno-exceptions,$(LH_CXXFLAGS)) -fexceptions -c $< -o $@
 
 $(BUILD)/lh/%.o: $(LITEHTML)/%.cpp
 	@mkdir -p $(dir $@)
