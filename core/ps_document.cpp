@@ -2071,6 +2071,8 @@ int ps_document_mouse_move(ps_document *doc, int x, int y, int scroll_y)
         return 0;
 
     const int doc_y = y + scroll_y;
+    const bool had_hover = doc->has_hover;
+    const ps_rect old_hover = doc->hover;
     bool      found = false;
     ps_rect   best {};
     long      best_area = 0;
@@ -2115,7 +2117,7 @@ int ps_document_mouse_move(ps_document *doc, int x, int y, int scroll_y)
         doc->has_hover = found;
     }
 
-    if(!doc->has_hover && doc->container.cursor_is_link()) {
+    if(doc->container.cursor_is_link()) {
         litehtml::position p;
         bool               got = link_box_at(doc->doc->root(), x, doc_y, p,
                                             nullptr);
@@ -2146,12 +2148,27 @@ int ps_document_mouse_move(ps_document *doc, int x, int y, int scroll_y)
             doc->hover.y1  = (int16_t)((int)p.y + (int)p.height);
             doc->has_hover = true;
         }
+        else if(!(changed && found)) {
+            /* No box for the link now under the cursor: drop the ring rather
+             * than leave it on the previous link. */
+            doc->has_hover = false;
+        }
     }
-    else if(doc->has_hover && !doc->container.cursor_is_link()) {
+    else if(doc->has_hover) {
         doc->has_hover = false;
     }
 
-    return changed ? 1 : 0;
+    /* A move between adjacent links need not cause a CSS repaint: when neither
+     * link has a :hover rule, litehtml returns false even though its hit target
+     * changed. The ring is POPSurf chrome rather than document paint, so its
+     * rectangle changing must dirty the page independently. */
+    const bool hover_changed =
+        had_hover != doc->has_hover ||
+        (doc->has_hover &&
+         (old_hover.x0 != doc->hover.x0 || old_hover.y0 != doc->hover.y0 ||
+          old_hover.x1 != doc->hover.x1 || old_hover.y1 != doc->hover.y1));
+
+    return changed || hover_changed ? 1 : 0;
 }
 
 int ps_document_hover_rect(const ps_document *doc, int scroll_y, ps_rect *out)
